@@ -140,6 +140,7 @@ func runSelfTests() {
         try videoTests()
         try latencyTests()
         qualityTests()
+        try audioTests()
         try multiScreenTests()
         let injector = InputInjector(); injector.rects = [0: CGRect(x: 0, y: 0, width: 1440, height: 900)]
         var posted = 0; injector.postEvent = { _ in posted += 1 }

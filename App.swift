@@ -276,8 +276,11 @@ struct LiveStats {
 // One host display (or virtual display) streamed to one viewer screen.
 final class HostStream {
     let screen: Int
-    let capture = Capture()
+    // Replaced by a live video restart; the stream, its source and its virtual display stay.
+    var capture = Capture()
     var virtualDisplay: VirtualDisplay?
+    var source: ScreenSource?
+    var size: (Int, Int, Int)?
     init(screen: Int) { self.screen = screen }
     func stop() { capture.stop(); virtualDisplay?.destroy(); virtualDisplay = nil }
 }
@@ -316,6 +319,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let updater = Updater()
     var streams = [HostStream]()
     var streamRequest: QualityRequest?
+    // Host: the active peer's audio, independent of video streams and live video restarts.
+    var audioCapture: HostAudioCapture?
+    var audioEpoch: UInt32 = 0
+    var hostAudio: AudioCodec?
+    var lastEffective: EffectiveQuality?
+    // Viewer: the last request sent, whether the host applies requests live, and the newest answered revision.
+    var sentRequest: QualityRequest?
+    var hostLive = false
+    var answeredRevision: UInt32 = 0
+    var liveWork: DispatchWorkItem?
+    var audioPlayer: AudioPlayer?
     let viewer = Viewer()
     var presentation = Presentation.window
     var wantsScreens = true
@@ -461,6 +475,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         deviceTimer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in self?.refreshDevices() }
         refreshDevices()
         settings.onSystemChanged = { [weak self] in self?.updateSystemInput() }
+        settings.onQualityChanged = { [weak self] in self?.qualityEdited() }
         if let listen = Permission.all.first(where: { $0.pane == "Privacy_ListenEvent" }), !listen.granted() { listen.request() }
         preventSleep.state = HostPreferences.preventSleep() ? .on : .off
         guestInput.state = (HostPreferences.allowGuestInput() && AXIsProcessTrusted()) ? .on : .off
@@ -961,6 +976,69 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         cursorTracker.stop()
         for s in streams { s.stop() }
         streams = []; streamRequest = nil; injector.rects = [:]
+        stopAudio(); hostAudio = nil; lastEffective = nil
+    }
+    func stopAudio() { audioCapture?.stop(); audioCapture = nil }
+    func startAudio(for p: Peer, codec: AudioCodec) {
+        stopAudio(); audioEpoch &+= 1
+        guard let a = try? HostAudioCapture(codec: codec, epoch: audioEpoch) else { hostAudio = nil; return }
+        audioCapture = a
+        let current = { [weak self, weak p, weak a] () -> Peer? in
+            guard let self, let p, let a, self.host.active === p, self.audioCapture === a else { return nil }
+            return p
+        }
+        a.onConfig = { c in current()?.send(c.wireMessage()) }
+        a.onPacket = { wire in current()?.sendAudio(wire) }
+        // Audio failures end audio only; video keeps running.
+        a.onError = { [weak self] message in
+            guard current() != nil, let self else { return }
+            self.stopAudio(); self.hostAudio = nil; StreamPerformanceLog.shared.record(["side": "audio", "event": "captureStopped", "error": message])
+        }
+        Task { @MainActor in
+            do { try await a.start() } catch {
+                guard current() != nil else { return }
+                self.stopAudio(); self.hostAudio = nil; StreamPerformanceLog.shared.record(["side": "audio", "event": "captureFailed", "error": "\(error)"])
+            }
+        }
+    }
+    func configureFlow(_ p: Peer, _ request: QualityRequest?) {
+        p.configureVideoFlow(ack: request?.ack == true, fps: request?.fps.rawValue ?? 30, streams: max(1, request?.screens?.count ?? 1), bitrateBps: (request?.bitrate.mbps ?? 8) * 1_000_000, burstMultiplier: Double(peakSixteenths(request?.priority)) / 2)
+    }
+    // Per-stream bitrate ceiling (nil: the encoder's own setting) and floor; ACK peers split the connection's ceiling.
+    func bitrateShare(_ request: QualityRequest?) -> (ceiling: Int?, floor: Int) {
+        let share = request?.ack == true ? max(1, request?.screens?.count ?? 1) : 1
+        return (request?.ack == true ? (request?.bitrate.mbps ?? 8) * 1_000_000 / share : nil, 500_000 / share)
+    }
+    func applyBitrate(_ capture: Capture, _ request: QualityRequest) {
+        let b = bitrateShare(request)
+        capture.updateBitrate(ceilingBps: b.ceiling ?? request.bitrate.mbps * 1_000_000, floorBps: b.floor, adaptive: request.adaptive == true)
+    }
+    // Adds this connection's audio, live and revision answers to what a capture reported.
+    func decorated(_ q: EffectiveQuality) -> EffectiveQuality {
+        var q = q
+        q.audio = hostAudio?.rawValue; q.live = streamRequest?.live == true; q.revision = streamRequest?.revision
+        if let r = streamRequest { q.bitrateMbps = r.bitrate.mbps; q.priority = r.priority }
+        return q
+    }
+    // A later QualityRequest from a live viewer. Older revisions are ignored; video restarts keep the peer,
+    // its ACK counters, audio, screen mapping and virtual displays.
+    func applyLive(_ p: Peer, _ req: QualityRequest) {
+        guard let cur = streamRequest, QualityRequest.isNewer(req.revision, than: cur.revision) else { return }
+        let change = QualityRequest.liveChange(from: cur, to: req)
+        guard change != .reconnect else { return }
+        streamRequest = req
+        StreamPerformanceLog.shared.record(["side": "configuration", "event": "live", "change": "\(change)", "revision": Int(req.revision ?? 0)])
+        switch change {
+        case .none, .reconnect:
+            if let q = lastEffective { p.send(decorated(q).wireMessage()) }
+        case .bitrate:
+            configureFlow(p, req)
+            for s in streams { applyBitrate(s.capture, req) }
+            if let q = lastEffective { let d = decorated(q); lastEffective = d; p.send(d.wireMessage()) }
+        case .restart:
+            configureFlow(p, req)
+            for s in streams { startStream(for: p, request: req, screen: s.screen, streamed: s.capture.streamIndex != nil, source: s.source, size: s.size, existing: s) }
+        }
     }
     // A 0.8 viewer (no screen list) gets one stream in the 0.8 wire format: the main display, or a virtual
     // display when it asked for one. A 0.9 viewer gets one stream per screen as decided by mapScreens.
@@ -968,7 +1046,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         gestureNoted = false
         stopStreams()
         streamRequest = request
-        p.configureVideoFlow(ack: request?.ack == true, fps: request?.fps.rawValue ?? 30, streams: max(1, request?.screens?.count ?? 1), bitrateBps: (request?.bitrate.mbps ?? 8) * 1_000_000, burstMultiplier: Double(peakSixteenths(request?.priority)) / 2)
+        configureFlow(p, request)
+        hostAudio = AudioCodec.choose(request?.audio)
+        if let codec = hostAudio { startAudio(for: p, codec: codec) }
         statusText = (p.greet ? "Tailscale로 연결됨." : "암호화 연결됨.") + " 화면 전송 준비 중…"
         guard let screens = request?.screens else {
             let vd = request?.virtualDisplay.flatMap { $0.enabled ? ($0.width, $0.height, $0.scale) : nil }
@@ -985,58 +1065,71 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
     // `source` nil or a missing physical display captures the main display.
-    func startStream(for p: Peer, request: QualityRequest?, screen: Int, streamed: Bool, source: ScreenSource?, size: (Int, Int, Int)?) {
+    // `existing` restarts that stream's video capture in place (live quality change), keeping its source and virtual display.
+    func startStream(for p: Peer, request: QualityRequest?, screen: Int, streamed: Bool, source: ScreenSource?, size: (Int, Int, Int)?, existing: HostStream? = nil) {
         let prefix = p.greet ? "Tailscale로 연결됨." : "암호화 연결됨."
         let inputNote = p.kind == .owner ? "같은 계정: 마우스·키보드 허용" : (guestInput.state == .on ? "연결코드: 마우스·키보드 허용" : "연결코드: 보기 전용")
-        let s = HostStream(screen: screen); streams.append(s)
+        let s: HostStream
+        if let existing { s = existing; s.capture.stop(); s.capture = Capture() }
+        else { s = HostStream(screen: screen); s.source = source; s.size = size; streams.append(s) }
         let capture = s.capture
         capture.streamIndex = streamed ? UInt8(screen) : nil
-        capture.onFrame = { [weak self, weak p, weak s] data, sent in
-            guard let self, let p, let s, self.host.active === p, self.streams.contains(where: { $0 === s }) else { sent(); return }
-            p.frame(data, valid: { [weak self, weak p, weak s] in
-                guard let self, let p, let s else { return false }
-                return self.host.active === p && self.streams.contains { $0 === s }
-            }, sent: sent)
+        // Frames, errors and start results count only while this capture is still its stream's current one.
+        let current = { [weak self, weak p, weak s, weak capture] () -> Bool in
+            guard let self, let p, let s, let capture else { return false }
+            return self.host.active === p && s.capture === capture && self.streams.contains { $0 === s }
         }
-        capture.onError = { [weak self, weak p] message in guard let self = self, self.host.active === p else { return }; p?.close(); self.statusText = message }
+        capture.onFrame = { [weak p] data, sent in
+            guard let p, current() else { sent(); return }
+            p.frame(data, valid: current, sent: sent)
+        }
+        capture.onError = { [weak self, weak p] message in guard let self, current() else { return }; p?.close(); self.statusText = message }
         var target: CGDirectDisplayID?
         var vdFallback = false
         switch source {
         case .virtual?:
-            if let size, let vd = VirtualDisplay(width: size.0, height: size.1, scale: size.2) { s.virtualDisplay = vd } else { vdFallback = true }
+            if s.virtualDisplay == nil {
+                if let size, let vd = VirtualDisplay(width: size.0, height: size.1, scale: size.2) { s.virtualDisplay = vd } else { vdFallback = true }
+            }
         case .physical(let id)?:
             target = HostDisplay.online().first { $0.id == id }?.cgID
         case nil: break
         }
-        let share = request?.ack == true ? max(1, request?.screens?.count ?? 1) : 1
-        let ceiling = request?.ack == true ? (request?.bitrate.mbps ?? 8) * 1_000_000 / share : nil
+        let (ceiling, floor) = bitrateShare(request)
         Task { @MainActor in
-            let alive = { self.host.active === p && self.streams.contains { $0 === s } }
+            let alive = current
             do {
                 let actual: EffectiveQuality
                 if let vd = s.virtualDisplay {
                     do {
-                        actual = try await capture.start(request: request, targetDisplayID: vd.displayID, isVirtual: true, fallbackPixelSize: (vd.pixelWidth, vd.pixelHeight), bitrateCeilingBps: ceiling, bitrateFloorBps: 500_000 / share)
+                        actual = try await capture.start(request: request, targetDisplayID: vd.displayID, isVirtual: true, fallbackPixelSize: (vd.pixelWidth, vd.pixelHeight), bitrateCeilingBps: ceiling, bitrateFloorBps: floor)
                     } catch where alive() {
                         s.virtualDisplay?.destroy(); s.virtualDisplay = nil
                         vdFallback = true
-                        actual = try await capture.start(request: request, targetDisplayID: nil, bitrateCeilingBps: ceiling, bitrateFloorBps: 500_000 / share)
+                        actual = try await capture.start(request: request, targetDisplayID: nil, bitrateCeilingBps: ceiling, bitrateFloorBps: floor)
                     }
                 } else {
-                    actual = try await capture.start(request: request, targetDisplayID: target, bitrateCeilingBps: ceiling, bitrateFloorBps: 500_000 / share)
+                    actual = try await capture.start(request: request, targetDisplayID: target, bitrateCeilingBps: ceiling, bitrateFloorBps: floor)
                 }
-                guard alive() else { s.stop(); return }
-                if request != nil { p.send(actual.wireMessage()) }
+                guard alive() else { self.discard(capture, of: s); return }
+                // A bitrate change that arrived while this capture was starting.
+                if let cur = self.streamRequest, cur.bitrate != request?.bitrate || cur.adaptive != request?.adaptive { self.applyBitrate(capture, cur) }
+                if request != nil { let q = self.decorated(actual); self.lastEffective = q; p.send(q.wireMessage()) }
                 if streamed { p.send(self.hostScreenMap().wireMessage()) }
                 let fallbackNote = vdFallback ? " 가상 화면을 만들지 못해 기본 화면을 전송합니다." : ""
                 let count = self.streams.count > 1 ? " 화면 \(self.streams.count)개," : ""
                 self.statusText = prefix + " 화면 전송 중 (\(count)\(actual.summary), \(inputNote))." + fallbackNote
             } catch {
+                guard alive() else { self.discard(capture, of: s); return }
                 s.stop()
-                guard alive() else { return }
                 p.close(); self.statusText = "화면 캡처 실패. 화면 기록 권한과 로그인 상태를 확인하세요."
             }
         }
+    }
+    // A superseded start stops only its own capture; the stream itself is stopped only once it was removed.
+    func discard(_ capture: Capture, of s: HostStream) {
+        capture.stop()
+        if !streams.contains(where: { $0 === s }) { s.stop() }
     }
     func hostScreenMap() -> ScreenMap {
         let displays = HostDisplay.streamable(HostDisplay.online())
@@ -1059,9 +1152,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         if data.first == QualityRequest.messageType {
-            guard awaitedPeer === p, streams.isEmpty, let req = QualityRequest.decodeWire(data) else { p.close(); return }
-            qualityWait?.cancel(); qualityWait = nil; awaitedPeer = nil
-            startCapture(for: p, request: req)
+            guard let req = QualityRequest.decodeWire(data) else { p.close(); return }
+            if awaitedPeer === p, streams.isEmpty {
+                qualityWait?.cancel(); qualityWait = nil; awaitedPeer = nil
+                startCapture(for: p, request: req)
+                return
+            }
+            // Only a viewer that announced live may send another request; older viewers never do.
+            guard streamRequest?.live == true, req.live == true else { p.close(); return }
+            applyLive(p, req)
             return
         }
         if data.first == ScreenSwitch.messageType {
@@ -1124,6 +1223,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let req = prefs.request(hevcDecode: VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC), virtualDisplay: vd, screens: self.clientScreens,
                                     dockGesture: DockGesture.supported ? osBuild : nil)
             p.send(req.wireMessage())
+            self.sentRequest = req; self.hostLive = false; self.answeredRevision = 0
+            // Ready before the host answers: its audio config can arrive ahead of EffectiveQuality. The output
+            // engine is only built once a config arrives; a host answering without audio stops it.
+            self.audioPlayer?.stop(); self.audioPlayer = req.audio == nil ? nil : AudioPlayer()
             self.session.connected()
             self.statusText = (p.greet ? "Tailscale로 연결됨." : "암호화 연결됨.") + " 화면을 클릭해 입력하세요. Command+Option+Escape는 긴급 중지입니다." + (AXIsProcessTrusted() ? "" : " 시스템 단축키와 제스처 전달에는 이 Mac의 기기 제어 및 데이터 접근과 입력 모니터링 권한이 필요합니다.")
             self.enterSession()
@@ -1139,10 +1242,30 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             if data.first == EffectiveQuality.messageType {
                 guard let eff = EffectiveQuality.decodeWire(data) else { p?.close(); return }
-                self.hostTiming = eff.timing; self.hostCursor = eff.cursor; self.hostDockGesture = eff.dockGesture; p?.enableVideoAcknowledgements(eff.ack)
+                p?.enableVideoAcknowledgements(eff.ack)
+                // A late answer to an older request must not undo a newer one.
+                if let r = eff.revision { guard r >= self.answeredRevision else { return }; self.answeredRevision = r }
+                self.hostLive = eff.live
+                let codec = eff.audio.flatMap(AudioCodec.init(rawValue:)).flatMap { AudioCodec.supported.contains($0) ? $0 : nil }
+                if codec == nil { self.audioPlayer?.stop(); self.audioPlayer = nil }
+                if let r = eff.revision, r > 0, let sent = self.sentRequest, r == sent.revision {
+                    // A virtual-display toggle still needs a reconnect even after live knobs applied.
+                    let topologyChanged = (sent.virtualDisplay?.enabled ?? false) != StreamQualityPreferences.load().singleScreenVirtual
+                    self.settings.setApplyNote(topologyChanged ? nil : "실시간 적용됨")
+                }
+                self.hostTiming = eff.timing; self.hostCursor = eff.cursor; self.hostDockGesture = eff.dockGesture
                 self.refreshCursor(); self.updateSystemInput()
                 for b in self.boards { b.setQuality(eff.summary) }
                 self.settings.setLastEffective(eff.summary)
+                return
+            }
+            // Audio that is malformed, stale or not negotiated is dropped; it never closes healthy video.
+            if data.first == AudioConfig.messageType {
+                if let c = AudioConfig.decodeWire(data) { self.audioPlayer?.configure(c) }
+                return
+            }
+            if data.first == AudioPacket.messageType {
+                if let a = AudioPacket.decodeWire(data) { self.audioPlayer?.receive(a) }
                 return
             }
             if data.first == CursorUpdate.messageType {
@@ -1196,6 +1319,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         p.onClose = { [weak self, weak p] in
             guard let self, let p, self.outbound === p else { return }
             self.outbound = nil; self.updateSystemInput()
+            self.audioPlayer?.stop(); self.audioPlayer = nil; self.hostLive = false
+            self.liveWork?.cancel(); self.liveWork = nil
             switch self.session.closed(failure: p.failure, refused: p.greet && p.connected) {
             case .retry(let attempt):
                 self.statusText = "재연결 중… (\(attempt)회)"
@@ -1213,7 +1338,28 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         p.start()
     }
-    @objc func disconnectViewer() { session.stop(); let p = outbound; outbound = nil; p?.close(); viewer.clear(); leaveSession(); updateSystemInput() }
+    @objc func disconnectViewer() { session.stop(); liveWork?.cancel(); liveWork = nil; let p = outbound; outbound = nil; p?.close(); audioPlayer?.stop(); audioPlayer = nil; viewer.clear(); leaveSession(); updateSystemInput() }
+    // Settings edited. Edge settings apply here at once; quality goes to a live host after a short debounce.
+    func qualityEdited() {
+        let prefs = StreamQualityPreferences.load()
+        edgeReturn = prefs.edgeReturn; remoteSide = prefs.remoteSide
+        liveWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.sendLiveQuality() }
+        liveWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+    func sendLiveQuality() {
+        liveWork = nil
+        guard inSession, let p = outbound, p.ready, let sent = sentRequest else { return }
+        let prefs = StreamQualityPreferences.load()
+        // The virtual-display choice changes screen topology and still applies on the next connection.
+        let topologyChanged = (sent.virtualDisplay?.enabled ?? false) != prefs.singleScreenVirtual
+        let next = sent.withLiveSettings(prefs)
+        guard QualityRequest.liveChange(from: sent, to: next) != .none else { settings.setApplyNote(topologyChanged ? nil : "적용됨"); return }
+        guard hostLive else { settings.setApplyNote(nil); return }
+        p.send(next.wireMessage()); sentRequest = next
+        settings.setApplyNote(topologyChanged ? nil : "적용 중")
+    }
     var forwardingKeys: Bool {
         guard outbound?.ready == true else { return false }
         switch presentation {

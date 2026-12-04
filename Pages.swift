@@ -571,6 +571,9 @@ final class SettingsPage: NSObject {
     private var lastEffective: String?
     private var isConnected = false
     private var changedWhileConnected = false
+    // Live apply state from the app ("적용 중", "실시간 적용됨"); nil falls back to the reconnect hint.
+    private var applyNote: String?
+    var onQualityChanged: (() -> Void)?
     var onSystemChanged: (() -> Void)?
     init(allowAccess: NSSwitch, preventSleep: NSSwitch) {
         self.allowAccess = allowAccess
@@ -646,13 +649,15 @@ final class SettingsPage: NSObject {
     func setLastEffective(_ summary: String) { lastEffective = summary; updateQualityNote() }
     func setConnected(_ connected: Bool) {
         isConnected = connected
-        if !connected { changedWhileConnected = false }
+        if !connected { changedWhileConnected = false; applyNote = nil }
         updateQualityNote()
     }
     private func updateQualityNote() {
         let base = "최근 연결: \(lastEffective ?? "없음")"
+        if isConnected, let applyNote { qualityNote.stringValue = "\(base)  ·  \(applyNote)"; return }
         qualityNote.stringValue = (isConnected && changedWhileConnected) ? "\(base)  ·  적용하려면 다시 연결" : base
     }
+    func setApplyNote(_ text: String?) { applyNote = text; updateQualityNote() }
     private func syncQualityControls() {
         let prefs = StreamQualityPreferences.load()
         codecPopup.selectItem(at: CodecPreference.allCases.firstIndex(of: prefs.codec) ?? 0)
@@ -694,11 +699,13 @@ final class SettingsPage: NSObject {
             }
             prefs.save(); syncQualityControls()
             if isConnected { changedWhileConnected = true; updateQualityNote() }
+            onQualityChanged?()
             return
         }
         prefs.save()
         updateChromaState(savedChroma: prefs.chroma)
         if isConnected { changedWhileConnected = true; updateQualityNote() }
+        onQualityChanged?()
     }
     @objc func open(_ sender: NSButton) { Permission.all[sender.tag].openSettings() }
     @objc func systemChanged() { UserDefaults.standard.set(system.state == .on, forKey: ShortcutAction.systemKey); onSystemChanged?() }

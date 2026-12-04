@@ -217,6 +217,14 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var sendMsSum = 0.0, sendCount = 0
     private var feedbackWarmupTicks = 2
     func requestKeyframe() { queue.async { self.needsKeyframe = true } }
+    // Live bitrate change: the running encoder and capture stay; the controller restarts from the new ceiling.
+    func updateBitrate(ceilingBps: Int, floorBps: Int, adaptive: Bool) {
+        queue.async {
+            self.ceilingBps = ceilingBps
+            self.bitrate = adaptive ? BitrateController(ceilingBps: ceilingBps, floorBps: floorBps) : nil
+            self.encoder?.setBitrate(ceilingBps)
+        }
+    }
     // Called on main once per second; deliveryMs is ACK delay above the path minimum, not propagation RTT.
     func tick(rttMs: Double?, deliveryMs: Double? = nil, peakDeliveryMs: Double? = nil) {
         queue.async {
@@ -321,7 +329,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         stream = nil
     }
     func stream(_ stream: SCStream, didStopWithError error: Error) {
-        DispatchQueue.main.async { [weak self] in self?.onError?("화면 캡처가 중단되었습니다.") }
+        // A capture stopped on purpose (live restart, screen switch) must not report into the new session.
+        DispatchQueue.main.async { [weak self] in guard let self, !self.stopped else { return }; self.onError?("화면 캡처가 중단되었습니다.") }
     }
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
         guard type == .screen, let encoder, let pixel = CMSampleBufferGetImageBuffer(sampleBuffer),

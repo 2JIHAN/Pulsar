@@ -536,6 +536,21 @@ final class Peer {
             }
         })
     }
+    private var audioMailbox = AudioSendMailbox()
+    // Host: audio packets go through a one-in-flight, one-latest mailbox (AudioSendMailbox), never pendingControl.
+    func sendAudio(_ data: Data) {
+        guard ready, !closed, let next = audioMailbox.offer(data) else { return }
+        transmitAudio(next)
+    }
+    private func transmitAudio(_ data: Data) {
+        connection.send(content: PacketParser.frame(data), completion: .contentProcessed { [weak self] error in
+            DispatchQueue.main.async {
+                guard let self, !self.closed else { return }
+                if error != nil { self.close(); return }
+                if let next = self.audioMailbox.completed() { self.transmitAudio(next) }
+            }
+        })
+    }
     func send(_ data: Data) {
         guard ready, !closed else { return }
         guard pendingControl < 64 else { close(); return }
@@ -848,7 +863,8 @@ struct StreamQualityPreferences: Equatable {
     }
     func request(hevcDecode: Bool, virtualDisplay: VirtualDisplayRequest? = nil, screens: [ClientScreen]? = nil, dockGesture: String? = nil) -> QualityRequest {
         QualityRequest(codec: codec, chroma: codec == .h264 ? .yuv420 : chroma, bitrate: bitrate, maxResolution: maxResolution, fps: fps, hevcDecode: hevcDecode, virtualDisplay: virtualDisplay, screens: screens,
-                       timing: true, adaptive: adaptiveBitrate, cursor: true, dockGesture: dockGesture, priority: priority, ack: true)
+                       timing: true, adaptive: adaptiveBitrate, cursor: true, dockGesture: dockGesture, priority: priority, ack: true,
+                       audio: AudioCodec.supported.isEmpty ? nil : AudioCodec.supported.map(\.rawValue), live: true, revision: 0)
     }
 }
 
@@ -1146,10 +1162,36 @@ struct QualityRequest: Codable, Equatable {
     var priority: StreamPriority? = nil
     // 0.18 viewers: they acknowledge consumed video with FrameAck once the host echoes `ack`.
     var ack: Bool? = nil
+    // 0.19 viewers: audio codec names they can decode, preferred first (unknown names are skipped).
+    // `live`: later QualityRequests on this connection change quality in place, each with a higher `revision`.
+    var audio: [String]? = nil
+    var live: Bool? = nil
+    var revision: UInt32? = nil
 
     func wireMessage() -> Data {
         let json = (try? JSONEncoder().encode(self)) ?? Data()
         return Data([Self.messageType]) + json
+    }
+    enum LiveChange: Equatable { case none, bitrate, restart, reconnect }
+    // Bitrate and adaptation retune the running encoder; encoder shape restarts video capture only; anything
+    // else (screens, virtual display, capabilities) needs a new connection.
+    static func liveChange(from a: QualityRequest, to b: QualityRequest) -> LiveChange {
+        var rest = b
+        rest.codec = a.codec; rest.chroma = a.chroma; rest.maxResolution = a.maxResolution; rest.fps = a.fps; rest.priority = a.priority
+        rest.bitrate = a.bitrate; rest.adaptive = a.adaptive; rest.revision = a.revision
+        guard rest == a else { return .reconnect }
+        if a.codec != b.codec || a.chroma != b.chroma || a.maxResolution != b.maxResolution || a.fps != b.fps || a.priority != b.priority { return .restart }
+        if a.bitrate != b.bitrate || a.adaptive != b.adaptive { return .bitrate }
+        return .none
+    }
+    static func isNewer(_ incoming: UInt32?, than current: UInt32?) -> Bool { (incoming ?? 0) > (current ?? 0) }
+    // Viewer: the next live request, taking only the live-changeable fields from the saved preferences.
+    func withLiveSettings(_ p: StreamQualityPreferences) -> QualityRequest {
+        var r = self
+        r.codec = p.codec; r.chroma = p.codec == .h264 ? .yuv420 : p.chroma; r.bitrate = p.bitrate; r.maxResolution = p.maxResolution
+        r.fps = p.fps; r.adaptive = p.adaptiveBitrate; r.priority = p.priority
+        r.revision = (revision ?? 0) &+ 1
+        return r
     }
     static func decodeWire(_ data: Data) -> QualityRequest? {
         guard data.first == messageType, data.count > 1, data.count <= maxWireBytes,
@@ -1157,6 +1199,7 @@ struct QualityRequest: Codable, Equatable {
         if let vd = req.virtualDisplay, !vd.valid { return nil }
         if let s = req.screens, !ClientScreen.validList(s) { return nil }
         if let b = req.dockGesture, b.isEmpty || b.count > 32 { return nil }
+        if let a = req.audio, a.count > 16 || a.contains(where: { $0.isEmpty || $0.count > 32 }) { return nil }
         return req
     }
 }
@@ -1180,9 +1223,14 @@ struct EffectiveQuality: Codable, Equatable {
     var priority: StreamPriority? = nil
     // The host flow-controls video with the viewer's FrameAck; the viewer may send them from now on.
     var ack: Bool = false
+    // 0.19: the audio codec the host sends (unknown names mean no audio here), whether later QualityRequests
+    // apply live, and the request revision this answers.
+    var audio: String? = nil
+    var live: Bool = false
+    var revision: UInt32? = nil
 
     enum CodingKeys: String, CodingKey {
-        case codec, chroma, bitrateMbps, maxResolution, fps, virtualDisplay, timing, cursor, dockGesture, priority, ack
+        case codec, chroma, bitrateMbps, maxResolution, fps, virtualDisplay, timing, cursor, dockGesture, priority, ack, audio, live, revision
     }
 
     init(codec: ResolvedCodec, chroma: ChromaOption, bitrateMbps: Int, maxResolution: MaxResolutionOption, fps: FPSOption, virtualDisplay: Bool = false, timing: Bool = false, cursor: Bool = false, dockGesture: Bool = false, ack: Bool = false) {
@@ -1211,6 +1259,9 @@ struct EffectiveQuality: Codable, Equatable {
         dockGesture = try c.decodeIfPresent(Bool.self, forKey: .dockGesture) ?? false
         priority = try c.decodeIfPresent(StreamPriority.self, forKey: .priority)
         ack = try c.decodeIfPresent(Bool.self, forKey: .ack) ?? false
+        audio = try c.decodeIfPresent(String.self, forKey: .audio)
+        live = try c.decodeIfPresent(Bool.self, forKey: .live) ?? false
+        revision = try c.decodeIfPresent(UInt32.self, forKey: .revision)
     }
 
     static let legacyDefaults = EffectiveQuality(codec: .h264, chroma: .yuv420, bitrateMbps: 8, maxResolution: .p1080, fps: .fps30)
@@ -1242,7 +1293,7 @@ struct EffectiveQuality: Codable, Equatable {
         guard data.first == messageType, data.count > 1, data.count <= maxWireBytes,
               let q = try? JSONDecoder().decode(EffectiveQuality.self, from: data.dropFirst()),
               BitrateOption.allowedMbps.contains(q.bitrateMbps),
-              !(q.codec == .h264 && q.chroma == .yuv444) else { return nil }
+              !(q.codec == .h264 && q.chroma == .yuv444), q.audio.map({ !$0.isEmpty && $0.count <= 32 }) ?? true else { return nil }
         return q
     }
 }
