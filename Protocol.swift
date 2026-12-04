@@ -43,6 +43,11 @@ struct PacketParser {
             packets.append(Data(buffer.dropFirst(4).prefix(n)))
             buffer.removeFirst(n + 4)
         }
+        // Data.removeFirst keeps the consumed storage alive; bound it even when a partial packet remains.
+        if buffer.isEmpty { buffer = Data() }
+        else if buffer.startIndex >= 1_048_576 {
+            buffer = buffer.withUnsafeBytes { Data(bytes: $0.baseAddress!, count: $0.count) }
+        }
         return packets
     }
     static func frame(_ data: Data) -> Data {
@@ -238,17 +243,149 @@ struct HostPreferences {
     }
 }
 
+// Viewer -> host [14][UInt64 BE count]: how many video messages (types 4 and 8, all streams together) this
+// connection has received and the app has consumed, as one contiguous prefix in wire order. Only sent after
+// the host echoed EffectiveQuality.ack. TCP keeps order and the negotiated host never drops a sent frame, so
+// both ends count the same messages without a per-frame id.
+enum FrameAck {
+    static let messageType: UInt8 = 14
+    static func wire(_ count: UInt64) -> Data { Data([messageType]) + withUnsafeBytes(of: count.bigEndian) { Data($0) } }
+    static func decode(_ data: Data) -> UInt64? {
+        guard data.count == 9, data.first == messageType else { return nil }
+        return data.dropFirst().reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+    }
+}
+// Host-side delivery state for one negotiated connection, read once a second on main.
+struct VideoDeliveryMetrics: Equatable {
+    var outstandingFrames: Int
+    var outstandingBytes: Int
+    var queuedFrames: Int
+    // Queueing above the path's own delay: the larger of the worst ACK excess over the minimum RTT in the
+    // last second and how far the oldest unacknowledged frame is past that minimum. 200 ms of pure
+    // propagation alone reads 0 here, so the bitrate controller does not cut for distance.
+    var congestionMs: Double
+    var minimumRttMs: Double?
+    var ledgerFull: Bool
+}
+// Sender ledger of frames handed to the socket and not yet acknowledged. Pure; `now` is injected (uptime ns).
+// The window is a bandwidth-delay product sized from the minimum ACK RTT, not the current (possibly
+// bloated) one, so a full send buffer cannot inflate its own allowance.
+struct VideoSendWindow {
+    static let seedRttNs: UInt64 = 200_000_000
+    static let stallNs: UInt64 = 10_000_000_000
+    static let minFrames = 4, maxFrames = 64
+    static let minBytes = 128 * 1024, maxBytes = 2 * 1024 * 1024
+    static let maxWireFrame = PacketParser.limit + 4
+    private static let rttBucketNs: UInt64 = 5_000_000_000
+    var fps: Int, streams: Int, bitrateBps: Int
+    var burstMultiplier: Double
+    private(set) var sent: UInt64 = 0
+    private(set) var acked: UInt64 = 0
+    private(set) var outstandingBytes = 0
+    private var ledger = [(at: UInt64, bytes: Int)]()
+    private var lastProgress: UInt64
+    // Minimum over two 5 s buckets, so the minimum follows a route change within 5-10 s.
+    private var rttBucketStart: UInt64
+    private var rttMinCurrent: UInt64?
+    private var rttMinPrevious: UInt64?
+    private var excess = [(at: UInt64, ns: UInt64)]()
+    init(fps: Int, streams: Int, bitrateBps: Int, burstMultiplier: Double = 1.5, now: UInt64 = TimedPing.now()) {
+        self.fps = fps; self.streams = streams; self.bitrateBps = bitrateBps; self.burstMultiplier = burstMultiplier
+        lastProgress = now; rttBucketStart = now
+    }
+    var outstandingFrames: Int { ledger.count }
+    var minimumRttNs: UInt64? { [rttMinCurrent, rttMinPrevious].compactMap { $0 }.min() }
+    private var rttNs: UInt64 { minimumRttNs ?? Self.seedRttNs }
+    // Frames in flight for every stream over one minimum RTT, plus two frame intervals of slack.
+    var frameBudget: Int {
+        let f = Double(max(1, fps)), total = f * Double(max(1, streams))
+        let need = Int((total * (Double(rttNs) / 1e9 + 2 / f)).rounded(.up)) + 1
+        return min(Self.maxFrames, max(Self.minFrames, need))
+    }
+    var byteBudget: Int {
+        let bdp = Double(max(0, bitrateBps)) / 8 * (Double(rttNs) / 1e9 + 0.05) * burstMultiplier
+        return max(Self.minBytes, min(Self.maxBytes, Int(bdp)))
+    }
+    // A frame larger than the byte budget (a big keyframe) goes only into an empty ledger, and its bytes
+    // then keep everything else out until it is acknowledged.
+    func canSend(_ bytes: Int) -> Bool {
+        guard bytes > 0, bytes <= Self.maxWireFrame else { return false }
+        if ledger.isEmpty { return true }
+        return ledger.count < frameBudget && outstandingBytes + bytes <= byteBudget
+    }
+    mutating func register(_ bytes: Int, now: UInt64 = TimedPing.now()) {
+        sent += 1; ledger.append((now, bytes)); outstandingBytes += bytes
+    }
+    // False is a protocol violation: an ACK beyond what was sent, or one going backwards. Equal is a no-op.
+    mutating func acknowledge(_ count: UInt64, now: UInt64 = TimedPing.now()) -> Bool {
+        guard count <= sent, count >= acked else { return false }
+        guard count > acked else { return true }
+        let n = Int(count - acked)
+        let newest = ledger[n - 1].at
+        outstandingBytes -= ledger[..<n].reduce(0) { $0 + $1.bytes }
+        ledger.removeFirst(n)
+        acked = count; lastProgress = now
+        let rtt = now > newest ? now - newest : 0
+        if now - min(now, rttBucketStart) >= Self.rttBucketNs {
+            rttMinPrevious = now - min(now, rttBucketStart) >= 2 * Self.rttBucketNs ? nil : rttMinCurrent
+            rttMinCurrent = nil; rttBucketStart = now
+        }
+        rttMinCurrent = min(rttMinCurrent ?? rtt, rtt)
+        excess.removeAll { now - min(now, $0.at) > 1_000_000_000 }
+        if excess.count >= 512 { excess.removeFirst() }
+        excess.append((now, rtt - min(rtt, rttNs)))
+        return true
+    }
+    func congestionNs(now: UInt64 = TimedPing.now()) -> UInt64 {
+        let recent = excess.filter { now - min(now, $0.at) <= 1_000_000_000 }.map(\.ns).max() ?? 0
+        let oldest = ledger.first.map { now - min(now, $0.at) } ?? 0
+        return max(recent, oldest - min(oldest, rttNs))
+    }
+    // Unacknowledged frames and no ACK progress for 10 s: the viewer is not consuming or the counts diverged.
+    func stalled(now: UInt64 = TimedPing.now()) -> Bool {
+        guard let first = ledger.first else { return false }
+        return now - min(now, max(lastProgress, first.at)) >= Self.stallNs
+    }
+    func metrics(queued: Int, headBytes: Int?, now: UInt64 = TimedPing.now()) -> VideoDeliveryMetrics {
+        VideoDeliveryMetrics(outstandingFrames: ledger.count, outstandingBytes: outstandingBytes, queuedFrames: queued,
+                             congestionMs: Double(congestionNs(now: now)) / 1_000_000, minimumRttMs: minimumRttNs.map { Double($0) / 1_000_000 },
+                             ledgerFull: headBytes.map { !canSend($0) } ?? (ledger.count >= frameBudget || outstandingBytes >= byteBudget))
+    }
+}
+// Viewer side: video messages are numbered in arrival order and may be consumed out of order across
+// screens; only the contiguous consumed prefix is acknowledged.
+struct VideoReceiveLedger {
+    static let maxHeld = 4096
+    private(set) var received: UInt64 = 0
+    private(set) var consumed: UInt64 = 0
+    private var done = Set<UInt64>()
+    mutating func receive() -> UInt64 { received += 1; return received }
+    // Repeated or unknown ordinals are ignored. False when too many frames finished behind one still held.
+    mutating func complete(_ ordinal: UInt64) -> Bool {
+        guard ordinal > consumed, ordinal <= received else { return true }
+        done.insert(ordinal)
+        while done.remove(consumed + 1) != nil { consumed += 1 }
+        return done.count <= Self.maxHeld
+    }
+}
+
+// Threading: Network.framework callbacks run on `networkQueue`, which alone owns the packet parser and
+// video parsing. Everything else (state, callbacks, flow control) is main-thread only; network results
+// and send completions hop to main before touching it.
 final class Peer {
     let connection: NWConnection
     var onPacket: ((Data) -> Void)?
+    // Video messages (types 4 and 8), parsed off main. The closure passed along must be called once the frame
+    // is consumed (enqueued or dropped); it retires the frame for FrameAck. When nil, video goes to onPacket
+    // and counts as consumed as soon as onPacket returns.
+    var onVideo: ((VideoFrame, @escaping () -> Void) -> Void)?
     var onReady: (() -> Void)?
     var onClose: (() -> Void)?
-    var parser = PacketParser()
     var failure: NWError?
     var ready = false
     var closed = false
     var lastReceive = Date()
-    // Uptime (ns) when the first byte of the packet being delivered to onPacket arrived, so a large
+    // Uptime (ns) when the first byte of the packet being delivered to onPacket/onVideo arrived, so a large
     // frame's receive time includes its transfer, not just the last chunk.
     private(set) var packetStart: UInt64 = 0
     var pendingControl = 0
@@ -258,74 +395,219 @@ final class Peer {
     let greet: Bool
     let kind: PeerKind
     private(set) var connected = false
+    let networkQueue = DispatchQueue(label: "Pulsar.peer.network", qos: .userInteractive)
+    // Network queue only.
+    private var netParser = PacketParser()
+    private var netPacketStart: UInt64 = 0
+    private var netHelloSeen: Bool
+    private var netLivenessPosted: UInt64 = 0
+    private struct Inbound { let packet: Data; let start: UInt64; let hello: Bool; let video: VideoFrame? }
+    // Viewer side: counted from the first video message, ACKs sent only once enabled.
+    private var inbound = VideoReceiveLedger()
+    private(set) var videoAcknowledgementsEnabled = false
+    private var ackInFlight = false
+    private var ackSent: UInt64 = 0
+    // Host side: nil until configured; `window` nil after configuring means the legacy unbounded path.
+    private(set) var videoAck: Bool?
+    private var window: VideoSendWindow?
+    private var queued = [(data: Data, valid: () -> Bool, sent: () -> Void)]()
+    // Each Capture holds at most two unsent outputs; more means a caller bug, so close instead of growing.
+    static let maxQueuedFrames = 24
     init(_ connection: NWConnection, greet: Bool = false, kind: PeerKind = .guest) {
         self.connection = connection
         self.greet = greet
         self.kind = kind
+        netHelloSeen = !greet
     }
     func start() {
-        connection.stateUpdateHandler = { [weak self] state in
-            guard let self = self, !self.closed else { return }
-            switch state {
-            case .ready where self.greet:
-                self.connected = true
-                self.connection.send(content: PacketParser.frame(Self.hello), completion: .contentProcessed { [weak self] e in if e != nil { self?.close() } })
-                self.receive()
-            case .ready: self.connected = true; self.ready = true; self.onReady?(); self.receive()
-            case .failed(let error): self.failure = error; self.close()
-            case .cancelled: self.close()
-            case .waiting(let error): if case .tls = error { self.failure = error; self.close() }
-            default: break
-            }
-        }
-        connection.start(queue: .main)
+        connection.stateUpdateHandler = { [weak self] state in DispatchQueue.main.async { self?.handle(state) } }
+        connection.start(queue: networkQueue)
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in if let self = self, !self.ready { self.close() } }
+    }
+    private func handle(_ state: NWConnection.State) {
+        guard !closed else { return }
+        switch state {
+        case .ready where greet:
+            connected = true
+            connection.send(content: PacketParser.frame(Self.hello), completion: .contentProcessed { [weak self] e in
+                if e != nil { DispatchQueue.main.async { self?.close() } }
+            })
+            receive()
+        case .ready: connected = true; ready = true; onReady?(); receive()
+        case .failed(let error): failure = error; close()
+        case .cancelled: close()
+        case .waiting(let error): if case .tls = error { failure = error; close() }
+        default: break
+        }
     }
     func receive() {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65536) { [weak self] data, _, complete, error in
-            guard let self = self, !self.closed else { return }
-            if let data = data, !data.isEmpty {
-                self.lastReceive = Date()
-                let now = TimedPing.now()
-                var start = self.parser.buffer.isEmpty ? now : self.packetStart
-                do {
-                    for packet in try self.parser.feed(data) {
-                        guard !self.closed else { return }
-                        self.packetStart = start; start = now
-                        if !self.ready {
-                            guard packet == Self.hello else { self.close(); return }
-                            self.ready = true; self.onReady?(); continue
-                        }
-                        self.onPacket?(packet)
-                    }
-                    self.packetStart = start
-                }
-                catch { self.close(); return }
-            }
-            if complete || error != nil { if let error = error { self.failure = error }; self.close() } else { self.receive() }
+            self?.ingest(data, complete: complete, error: error)
         }
+    }
+    // Network queue. Complete packets go to main as one batch, and main re-arms the receive after
+    // delivering it, so at most one batch waits on main. A chunk that completes nothing re-arms here.
+    private func ingest(_ data: Data?, complete: Bool, error: NWError?) {
+        var batch = [Inbound](), fault = false
+        let now = TimedPing.now()
+        let got = data.map { !$0.isEmpty } ?? false
+        if let data, got {
+            var start = netParser.buffer.isEmpty ? now : netPacketStart
+            do {
+                for packet in try netParser.feed(data) {
+                    if !netHelloSeen {
+                        guard packet == Self.hello else { fault = true; break }
+                        netHelloSeen = true
+                        batch.append(Inbound(packet: packet, start: start, hello: true, video: nil)); start = now; continue
+                    }
+                    let video = packet.first == 4 || packet.first == 8 ? try? VideoFrame.parse(packet) : nil
+                    batch.append(Inbound(packet: packet, start: start, hello: false, video: video)); start = now
+                }
+                netPacketStart = start
+            } catch { fault = true }
+        }
+        if batch.isEmpty, !fault, !complete, error == nil {
+            // A large frame still arriving keeps the peer alive without a main hop per chunk.
+            if got, now - min(now, netLivenessPosted) >= 250_000_000 {
+                netLivenessPosted = now
+                DispatchQueue.main.async { [weak self] in if let self, !self.closed { self.lastReceive = Date() } }
+            }
+            receive(); return
+        }
+        DispatchQueue.main.async { [weak self] in self?.publish(batch, got: got, fault: fault, complete: complete, error: error) }
+    }
+    private func publish(_ batch: [Inbound], got: Bool, fault: Bool, complete: Bool, error: NWError?) {
+        guard !closed else { return }
+        if got { lastReceive = Date() }
+        for item in batch {
+            guard !closed else { return }
+            packetStart = item.start
+            if item.hello { ready = true; onReady?() } else { deliver(item) }
+        }
+        guard !closed else { return }
+        if fault { close() } else if complete || error != nil { if let error { failure = error }; close() } else { receive() }
+    }
+    private func deliver(_ item: Inbound) {
+        let packet = item.packet
+        if packet.first == FrameAck.messageType {
+            // Only a host that negotiated ACKs accepts them; anything malformed or inconsistent closes.
+            guard let n = FrameAck.decode(packet), window?.acknowledge(n) == true else { close(); return }
+            pumpVideo(); return
+        }
+        guard packet.first == 4 || packet.first == 8 else { onPacket?(packet); return }
+        let ordinal = inbound.receive()
+        guard let onVideo else { onPacket?(packet); retire(ordinal); return }
+        guard let frame = item.video else { close(); return }
+        onVideo(frame) { [weak self] in
+            if Thread.isMainThread { self?.retire(ordinal) } else { DispatchQueue.main.async { self?.retire(ordinal) } }
+        }
+    }
+    private func retire(_ ordinal: UInt64) {
+        guard !closed else { return }
+        guard inbound.complete(ordinal) else { close(); return }
+        sendAck()
+    }
+    // Viewer: call with EffectiveQuality.ack. Frames consumed before this are covered by the first ACK.
+    func enableVideoAcknowledgements(_ enabled: Bool) {
+        videoAcknowledgementsEnabled = enabled
+        sendAck()
+    }
+    // One ACK in flight; the newest count goes out when it completes. Kept out of pendingControl, whose
+    // cap would close a peer whose uplink is briefly slow.
+    private func sendAck() {
+        guard videoAcknowledgementsEnabled, ready, !closed, !ackInFlight, inbound.consumed > ackSent else { return }
+        ackSent = inbound.consumed; ackInFlight = true
+        connection.send(content: PacketParser.frame(FrameAck.wire(ackSent)), completion: .contentProcessed { [weak self] e in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.ackInFlight = false
+                if e != nil { self.close() } else { self.sendAck() }
+            }
+        })
     }
     func send(_ data: Data) {
         guard ready, !closed else { return }
         guard pendingControl < 64 else { close(); return }
         pendingControl += 1
         connection.send(content: PacketParser.frame(data), completion: .contentProcessed { [weak self] error in
-            guard let self = self else { return }; self.pendingControl -= 1
-            if error != nil { self.close() }
+            DispatchQueue.main.async {
+                guard let self = self else { return }; self.pendingControl -= 1
+                if error != nil { self.close() }
+            }
         })
     }
-    // Every encoded frame must arrive or the H.264 reference chain breaks, so frames are never
-    // coalesced here. The host limits how many frames are in flight before encoding instead.
-    func frame(_ data: Data, sent: @escaping () -> Void) {
-        guard ready, !closed else { return }
-        connection.send(content: PacketParser.frame(data), completion: .contentProcessed { [weak self] error in
-            sent()
-            if error != nil { self?.close() }
-        })
+    // Host: before capture starts. `ack` false keeps the legacy path; the first call fixes the mode for this
+    // connection (a negotiated peer never falls back to unbounded sends). Later calls only retune the window.
+    // `bitrateBps` is the whole connection's ceiling.
+    func configureVideoFlow(ack: Bool, fps: Int, streams: Int, bitrateBps: Int, burstMultiplier: Double = 1.5) {
+        if videoAck == nil {
+            videoAck = ack
+            guard ack else { return }
+            window = VideoSendWindow(fps: fps, streams: streams, bitrateBps: bitrateBps, burstMultiplier: burstMultiplier)
+            watchVideoProgress()
+        } else if videoAck == true, ack {
+            window?.fps = fps; window?.streams = streams; window?.bitrateBps = bitrateBps; window?.burstMultiplier = burstMultiplier
+            pumpVideo()
+        }
+    }
+    var videoMetrics: VideoDeliveryMetrics? {
+        window?.metrics(queued: queued.count, headBytes: queued.first.map { $0.data.count + 4 })
+    }
+    // Every encoded frame must arrive or the H.264 reference chain breaks, so frames are never dropped
+    // here. `sent` fires once: when the socket took the bytes, when `valid` turns false before sending,
+    // or when the peer closes. Negotiated peers queue frames until the ACK window has room.
+    func frame(_ data: Data, valid: @escaping () -> Bool = { true }, sent: @escaping () -> Void) {
+        guard ready, !closed else { sent(); return }
+        guard window != nil else {
+            connection.send(content: PacketParser.frame(data), completion: .contentProcessed { [weak self] error in
+                DispatchQueue.main.async { sent(); if error != nil { self?.close() } }
+            })
+            return
+        }
+        guard !data.isEmpty, data.count <= PacketParser.limit else { sent(); close(); return }
+        queued.append((data, valid, sent))
+        if queued.count > Self.maxQueuedFrames {
+            // Stopped streams (rapid screen switches) may leave stale frames anywhere in the queue.
+            let all = queued; queued = []
+            for f in all { if f.valid() { queued.append(f) } else { f.sent() } }
+        }
+        guard queued.count <= Self.maxQueuedFrames else { close(); return }
+        pumpVideo()
+    }
+    // Counts a frame only when it is handed to the socket. The send completion releases the encoder
+    // slot; only the viewer's ACK frees the window.
+    private func pumpVideo() {
+        while ready, !closed, let head = queued.first {
+            if !head.valid() { queued.removeFirst(); head.sent(); continue }
+            let bytes = head.data.count + 4
+            guard window?.canSend(bytes) == true else { return }
+            queued.removeFirst()
+            window?.register(bytes)
+            let sent = head.sent
+            connection.send(content: PacketParser.frame(head.data), completion: .contentProcessed { [weak self] error in
+                DispatchQueue.main.async { sent(); if error != nil { self?.close() } }
+            })
+        }
+    }
+    // Once a second: pump eligible frames, and close when frames sit unacknowledged for 10 s while the
+    // viewer still sends other packets (it is alive but not consuming, or the counts diverged).
+    func checkVideoProgress() {
+        guard !closed, window != nil else { return }
+        pumpVideo()
+        if window?.stalled() == true, Date().timeIntervalSince(lastReceive) < 10 { close() }
+    }
+    private func watchVideoProgress() {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, !self.closed else { return }
+            self.checkVideoProgress(); self.watchVideoProgress()
+        }
     }
     func close() {
         guard !closed else { return }; closed = true; ready = false
-        connection.cancel(); onClose?(); onClose = nil
+        connection.cancel()
+        let pending = queued; queued = []
+        for f in pending { f.sent() }
+        onClose?(); onClose = nil
     }
 }
 // Keeps one authenticated peer. A newly authenticated peer replaces the active one because a
@@ -555,7 +837,7 @@ struct StreamQualityPreferences: Equatable {
     }
     func request(hevcDecode: Bool, virtualDisplay: VirtualDisplayRequest? = nil, screens: [ClientScreen]? = nil, dockGesture: String? = nil) -> QualityRequest {
         QualityRequest(codec: codec, chroma: codec == .h264 ? .yuv420 : chroma, bitrate: bitrate, maxResolution: maxResolution, fps: fps, hevcDecode: hevcDecode, virtualDisplay: virtualDisplay, screens: screens,
-                       timing: true, adaptive: adaptiveBitrate, cursor: true, dockGesture: dockGesture, priority: priority)
+                       timing: true, adaptive: adaptiveBitrate, cursor: true, dockGesture: dockGesture, priority: priority, ack: true)
     }
 }
 
@@ -851,6 +1133,8 @@ struct QualityRequest: Codable, Equatable {
     var dockGesture: String? = nil
     // 0.16 viewers: speed or quality priority for the host encoder. Absent keeps the 0.15 encoder settings.
     var priority: StreamPriority? = nil
+    // 0.18 viewers: they acknowledge consumed video with FrameAck once the host echoes `ack`.
+    var ack: Bool? = nil
 
     func wireMessage() -> Data {
         let json = (try? JSONEncoder().encode(self)) ?? Data()
@@ -883,12 +1167,14 @@ struct EffectiveQuality: Codable, Equatable {
     var dockGesture: Bool = false
     // The encoder priority the host applied; nil from hosts before 0.16 or for viewers that sent none.
     var priority: StreamPriority? = nil
+    // The host flow-controls video with the viewer's FrameAck; the viewer may send them from now on.
+    var ack: Bool = false
 
     enum CodingKeys: String, CodingKey {
-        case codec, chroma, bitrateMbps, maxResolution, fps, virtualDisplay, timing, cursor, dockGesture, priority
+        case codec, chroma, bitrateMbps, maxResolution, fps, virtualDisplay, timing, cursor, dockGesture, priority, ack
     }
 
-    init(codec: ResolvedCodec, chroma: ChromaOption, bitrateMbps: Int, maxResolution: MaxResolutionOption, fps: FPSOption, virtualDisplay: Bool = false, timing: Bool = false, cursor: Bool = false, dockGesture: Bool = false) {
+    init(codec: ResolvedCodec, chroma: ChromaOption, bitrateMbps: Int, maxResolution: MaxResolutionOption, fps: FPSOption, virtualDisplay: Bool = false, timing: Bool = false, cursor: Bool = false, dockGesture: Bool = false, ack: Bool = false) {
         self.codec = codec
         self.chroma = chroma
         self.bitrateMbps = bitrateMbps
@@ -898,6 +1184,7 @@ struct EffectiveQuality: Codable, Equatable {
         self.timing = timing
         self.cursor = cursor
         self.dockGesture = dockGesture
+        self.ack = ack
     }
 
     init(from decoder: Decoder) throws {
@@ -912,6 +1199,7 @@ struct EffectiveQuality: Codable, Equatable {
         cursor = try c.decodeIfPresent(Bool.self, forKey: .cursor) ?? false
         dockGesture = try c.decodeIfPresent(Bool.self, forKey: .dockGesture) ?? false
         priority = try c.decodeIfPresent(StreamPriority.self, forKey: .priority)
+        ack = try c.decodeIfPresent(Bool.self, forKey: .ack) ?? false
     }
 
     static let legacyDefaults = EffectiveQuality(codec: .h264, chroma: .yuv420, bitrateMbps: 8, maxResolution: .p1080, fps: .fps30)
@@ -930,7 +1218,7 @@ struct EffectiveQuality: Codable, Equatable {
         let resolvedChroma: ChromaOption = (resolvedCodec == .hevc && req.chroma == .yuv444 && hostHEVC444Encode) ? .yuv444 : .yuv420
         let mbps = BitrateOption.allowedMbps.contains(req.bitrate.mbps) ? req.bitrate.mbps : 8
         var q = EffectiveQuality(codec: resolvedCodec, chroma: resolvedChroma, bitrateMbps: mbps, maxResolution: req.maxResolution, fps: req.fps, virtualDisplay: virtualDisplay, timing: req.timing ?? false,
-                                cursor: req.cursor ?? false, dockGesture: hostDockGesture && req.dockGesture != nil && req.dockGesture == hostBuild)
+                                cursor: req.cursor ?? false, dockGesture: hostDockGesture && req.dockGesture != nil && req.dockGesture == hostBuild, ack: req.ack ?? false)
         q.priority = req.priority
         return q
     }

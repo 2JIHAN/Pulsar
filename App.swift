@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Network
 import ApplicationServices
 import AVFoundation
@@ -50,6 +51,16 @@ final class SleepAssertion {
     deinit { set(false) }
 }
 
+struct RendererBackpressure {
+    private var blockedSince: TimeInterval?
+    mutating func observe(ready: Bool, now: TimeInterval) -> Bool {
+        if ready { blockedSince = nil; return false }
+        guard let since = blockedSince else { blockedSince = now; return false }
+        if now - since < 1 { return false }
+        blockedSince = nil; return true
+    }
+    mutating func reset() { blockedSince = nil }
+}
 final class Viewer: NSView {
     let display = AVSampleBufferDisplayLayer()
     var format: CMVideoFormatDescription?
@@ -60,6 +71,58 @@ final class Viewer: NSView {
     // Sends a KeyframeRequest for this viewer's stream (only to 0.9+ hosts, which know type 11).
     var onNeedKeyframe: (() -> Void)?
     private var keyframeAsked: TimeInterval?
+    private var rendererPressure = RendererBackpressure()
+    private(set) var rendererResets = 0
+    private(set) var waitingForKeyframe = 0
+    private struct QueuedFrame { let frame: VideoFrame; let completed: (Bool) -> Void }
+    private var queuedFrames = [QueuedFrame]()
+    private var requestingFrames = false
+    private var drainingFrames = false
+    private var progressTime = ProcessInfo.processInfo.systemUptime
+    private var watchGeneration = 0
+    var queuedFrameCount: Int { queuedFrames.count }
+    func enqueue(_ frame: VideoFrame, completed: @escaping (Bool) -> Void) {
+        guard queuedFrames.count < 64 else { completed(false); return }
+        let wasEmpty = queuedFrames.isEmpty
+        queuedFrames.append(QueuedFrame(frame: frame, completed: completed))
+        if wasEmpty { progressTime = ProcessInfo.processInfo.systemUptime; watchGeneration += 1; watchProgress(watchGeneration) }
+        drainFrames()
+    }
+    private func drainFrames() {
+        guard !drainingFrames else { return }
+        drainingFrames = true; defer { drainingFrames = false }
+        let renderer = display.sampleBufferRenderer
+        while !queuedFrames.isEmpty && renderer.isReadyForMoreMediaData {
+            let item = queuedFrames.removeFirst()
+            let ok = show(item.frame)
+            progressTime = ProcessInfo.processInfo.systemUptime
+            item.completed(ok)
+        }
+        if queuedFrames.isEmpty {
+            watchGeneration += 1
+            if requestingFrames { renderer.stopRequestingMediaData(); requestingFrames = false }
+        } else if !requestingFrames {
+            requestingFrames = true
+            renderer.requestMediaDataWhenReady(on: .main) { [weak self] in self?.drainFrames() }
+        }
+    }
+    private func watchProgress(_ generation: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+            guard let self, self.watchGeneration == generation, !self.queuedFrames.isEmpty else { return }
+            if ProcessInfo.processInfo.systemUptime - self.progressTime >= 1 {
+                let renderer = self.display.sampleBufferRenderer
+                if self.requestingFrames { renderer.stopRequestingMediaData(); self.requestingFrames = false }
+                renderer.flush(); self.format = nil; self.rendererPressure.reset(); self.rendererResets += 1
+                self.finishQueuedFrames()
+                self.requestKeyframe()
+            } else { self.watchProgress(generation) }
+        }
+    }
+    private func finishQueuedFrames() {
+        let pending = queuedFrames; queuedFrames.removeAll(); watchGeneration += 1
+        for item in pending { item.completed(true) }
+    }
+
     var tracksMouse = true
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
@@ -74,8 +137,11 @@ final class Viewer: NSView {
     // safety interval otherwise), older hosts every 2 s anyway.
     func show(_ frame: VideoFrame) -> Bool {
         let renderer = display.sampleBufferRenderer
-        if renderer.status == .failed { renderer.flush(); format = nil }
-        if !frame.keyframe && format == nil { requestKeyframe() }
+        let congested = format != nil && rendererPressure.observe(ready: renderer.isReadyForMoreMediaData, now: ProcessInfo.processInfo.systemUptime)
+        if renderer.status == .failed || congested {
+            renderer.flush(); format = nil; rendererPressure.reset(); rendererResets += 1
+        }
+        if !frame.keyframe && format == nil { waitingForKeyframe += 1; requestKeyframe() }
         if frame.keyframe {
             keyframeAsked = nil
             guard let next = videoFormat(frame) else { return false }
@@ -94,7 +160,7 @@ final class Viewer: NSView {
         if let asked = keyframeAsked, now - asked < 2 { return }
         keyframeAsked = now; onNeedKeyframe?()
     }
-    func clear() { format = nil; videoSize = .zero; display.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil) }
+    func clear() { format = nil; videoSize = .zero; rendererPressure.reset(); if requestingFrames { display.sampleBufferRenderer.stopRequestingMediaData(); requestingFrames = false }; finishQueuedFrames(); display.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil) }
     override func layout() {
         super.layout()
         // The layer frame is already the aspect-fit contentRect; resizeAspect also keeps the first frame
@@ -190,8 +256,9 @@ struct LiveStats {
     var rttMs: Double?
     var encodeSum = 0.0, displaySum = 0.0, timed = 0, displayed = 0, skipped = 0
     var bitrateMbps: Double?
-    mutating func add(_ t: FrameTiming, displayMs: Double?) {
-        encodeSum += t.encodeMs; timed += 1; skipped += Int(t.skipped); bitrateMbps = t.bitrateMbps
+    private var streamTargets = [Int: Double]()
+    mutating func add(_ t: FrameTiming, displayMs: Double?, stream: Int = 0) {
+        encodeSum += t.encodeMs; timed += 1; skipped += Int(t.skipped); streamTargets[stream] = t.bitrateMbps; bitrateMbps = streamTargets.values.reduce(0, +)
         if let d = displayMs { displaySum += d; displayed += 1 }
     }
     mutating func reset() { encodeSum = 0; displaySum = 0; timed = 0; displayed = 0; skipped = 0 }
@@ -201,7 +268,7 @@ struct LiveStats {
         var parts = [String(format: "%dfps", fps), bitrateMbps.map { String(format: "%.1f/%gMbps", mbps, ($0 * 10).rounded() / 10) } ?? String(format: "%.1fMbps", mbps)]
         if let r = rttMs { parts.append(String(format: "왕복 %.0fms", r)) }
         if timed > 0 { parts.append(String(format: "인코딩 %.0fms", encodeSum / Double(timed))) }
-        if displayed > 0 { parts.append(String(format: "표시 %.0fms", displaySum / Double(displayed))) }
+        if displayed > 0 { parts.append(String(format: "수신 %.0fms", displaySum / Double(displayed))) }
         parts.append("건너뜀 \(skipped)")
         return parts.joined(separator: " · ")
     }
@@ -379,7 +446,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if Date().timeIntervalSince(p.lastReceive) > 20 { p.close() } else { p.send(timed ? TimedPing.ping(TimedPing.now()) : Data([3])) }
             }
             let rtt = self.hostRtt; self.hostRtt = nil
-            for s in self.streams { s.capture.tick(rttMs: rtt) }
+            let feedback = self.host.active?.videoMetrics
+            for s in self.streams { s.capture.tick(rttMs: rtt, deliveryMs: feedback?.congestionMs) }
+            if let feedback {
+                StreamPerformanceLog.shared.record(["side": "transport", "outstandingFrames": feedback.outstandingFrames,
+                    "outstandingBytes": feedback.outstandingBytes, "queuedFrames": feedback.queuedFrames,
+                    "congestionMs": feedback.congestionMs, "minimumRttMs": feedback.minimumRttMs ?? NSNull(), "ledgerFull": feedback.ledgerFull])
+            }
             if let p = self.outbound, p.ready {
                 if Date().timeIntervalSince(p.lastReceive) > ViewerSession.silenceLimit { p.close() } else { p.send(self.hostTiming ? TimedPing.ping(TimedPing.now()) : Data([3])) }
             }
@@ -528,6 +601,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard outbound?.ready == true else { return }
             let text = stats.text(fps: frames, mbps: Double(bytes) * 8 / 1_000_000, timing: hostTiming)
             for b in boards { b.live(peer: peerName, metrics: text) }
+            StreamPerformanceLog.shared.record(["side": "viewer", "fps": frames, "bytes": bytes, "streams": remoteScreens.count,
+                "rttMs": stats.rttMs ?? NSNull(), "encodeMs": stats.timed > 0 ? stats.encodeSum / Double(stats.timed) : NSNull(),
+                "receiveMs": stats.displayed > 0 ? stats.displaySum / Double(stats.displayed) : NSNull(), "skipped": stats.skipped,
+                "targetMbps": stats.bitrateMbps ?? NSNull(), "rendererResets": remoteScreens.reduce(viewer.rendererResets) { $0 + $1.viewer.rendererResets },
+                "rendererQueued": remoteScreens.reduce(viewer.queuedFrameCount) { $0 + $1.viewer.queuedFrameCount },
+                "waitingForKeyframe": remoteScreens.reduce(viewer.waitingForKeyframe) { $0 + $1.viewer.waitingForKeyframe }])
             frames = 0; bytes = 0; stats.reset()
         } else if window.isVisible {
             if content.current == 0 { computers.refreshPermissions() }
@@ -889,6 +968,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         gestureNoted = false
         stopStreams()
         streamRequest = request
+        p.configureVideoFlow(ack: request?.ack == true, fps: request?.fps.rawValue ?? 30, streams: max(1, request?.screens?.count ?? 1), bitrateBps: (request?.bitrate.mbps ?? 8) * 1_000_000, burstMultiplier: Double(peakSixteenths(request?.priority)) / 2)
         statusText = (p.greet ? "Tailscale로 연결됨." : "암호화 연결됨.") + " 화면 전송 준비 중…"
         guard let screens = request?.screens else {
             let vd = request?.virtualDisplay.flatMap { $0.enabled ? ($0.width, $0.height, $0.scale) : nil }
@@ -912,8 +992,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let capture = s.capture
         capture.streamIndex = streamed ? UInt8(screen) : nil
         capture.onFrame = { [weak self, weak p, weak s] data, sent in
-            guard let self, let s, self.host.active === p, self.streams.contains(where: { $0 === s }) else { return }
-            p?.frame(data, sent: sent)
+            guard let self, let p, let s, self.host.active === p, self.streams.contains(where: { $0 === s }) else { sent(); return }
+            p.frame(data, valid: { [weak self, weak p, weak s] in
+                guard let self, let p, let s else { return false }
+                return self.host.active === p && self.streams.contains { $0 === s }
+            }, sent: sent)
         }
         capture.onError = { [weak self, weak p] message in guard let self = self, self.host.active === p else { return }; p?.close(); self.statusText = message }
         var target: CGDirectDisplayID?
@@ -925,20 +1008,22 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             target = HostDisplay.online().first { $0.id == id }?.cgID
         case nil: break
         }
+        let share = request?.ack == true ? max(1, request?.screens?.count ?? 1) : 1
+        let ceiling = request?.ack == true ? (request?.bitrate.mbps ?? 8) * 1_000_000 / share : nil
         Task { @MainActor in
             let alive = { self.host.active === p && self.streams.contains { $0 === s } }
             do {
                 let actual: EffectiveQuality
                 if let vd = s.virtualDisplay {
                     do {
-                        actual = try await capture.start(request: request, targetDisplayID: vd.displayID, isVirtual: true, fallbackPixelSize: (vd.pixelWidth, vd.pixelHeight))
+                        actual = try await capture.start(request: request, targetDisplayID: vd.displayID, isVirtual: true, fallbackPixelSize: (vd.pixelWidth, vd.pixelHeight), bitrateCeilingBps: ceiling, bitrateFloorBps: 500_000 / share)
                     } catch where alive() {
                         s.virtualDisplay?.destroy(); s.virtualDisplay = nil
                         vdFallback = true
-                        actual = try await capture.start(request: request, targetDisplayID: nil)
+                        actual = try await capture.start(request: request, targetDisplayID: nil, bitrateCeilingBps: ceiling, bitrateFloorBps: 500_000 / share)
                     }
                 } else {
-                    actual = try await capture.start(request: request, targetDisplayID: target)
+                    actual = try await capture.start(request: request, targetDisplayID: target, bitrateCeilingBps: ceiling, bitrateFloorBps: 500_000 / share)
                 }
                 guard alive() else { s.stop(); return }
                 if request != nil { p.send(actual.wireMessage()) }
@@ -1054,7 +1139,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             if data.first == EffectiveQuality.messageType {
                 guard let eff = EffectiveQuality.decodeWire(data) else { p?.close(); return }
-                self.hostTiming = eff.timing; self.hostCursor = eff.cursor; self.hostDockGesture = eff.dockGesture
+                self.hostTiming = eff.timing; self.hostCursor = eff.cursor; self.hostDockGesture = eff.dockGesture; p?.enableVideoAcknowledgements(eff.ack)
                 self.refreshCursor(); self.updateSystemInput()
                 for b in self.boards { b.setQuality(eff.summary) }
                 self.settings.setLastEffective(eff.summary)
@@ -1075,11 +1160,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 }
                 return
             }
-            guard let frame = try? VideoFrame.parse(data) else { p?.close(); return }
+            p?.close()
+        }
+        p.onVideo = { [weak self, weak p] frame, consumed in
+            guard let self else { consumed(); return }
             // A 0.8 host streams only its main display, so only this Mac's main screen keeps a window.
             if frame.stream == nil, !self.legacyHost {
                 self.legacyHost = true
-                for rs in self.remoteScreens where rs.id != 0 { rs.window.orderOut(nil); rs.window.close() }
+                for rs in self.remoteScreens where rs.id != 0 { rs.viewer.clear(); rs.window.orderOut(nil); rs.window.close() }
                 self.remoteScreens.removeAll { $0.id != 0 }
             }
             let id = Int(frame.stream ?? 0)
@@ -1089,10 +1177,20 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             case .window: target = id == 0 ? self.viewer : nil
             case .local: target = nil
             }
-            if let target, !target.show(frame) { p?.close(); return }
-            if let t = frame.timing { self.stats.add(t, displayMs: target == nil ? nil : TimedPing.msSince(p?.packetStart ?? 0)) }
-            if id == 0 { self.frames += 1 }
-            self.bytes += data.count
+            let receivedAt = p?.packetStart ?? 0
+            let isPresented = target != nil
+            let wireBytes = (frame.stream == nil ? 2 : 3) + (frame.timing == nil ? 0 : 5) + frame.parameterSets.reduce(0) { $0 + $1.count + 2 } + frame.avcc.count
+            let finish: (Bool) -> Void = { [weak self, weak p] ok in
+                guard let self else { consumed(); return }
+                if !ok { p?.close(); consumed(); return }
+                if let t = frame.timing { self.stats.add(t, displayMs: isPresented ? TimedPing.msSince(receivedAt) : nil, stream: id) }
+                if id == 0 { self.frames += 1 }; self.bytes += wireBytes
+                consumed()
+            }
+            if let target {
+                if p?.videoAcknowledgementsEnabled == true { target.enqueue(frame, completed: finish) }
+                else { finish(target.show(frame)) }
+            } else { finish(true) }
         }
         // The last frame stays on screen while redialing.
         p.onClose = { [weak self, weak p] in
@@ -1144,5 +1242,38 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard sender === window, inSession else { return true }
         disconnectViewer(); return false
     }
-    func applicationWillTerminate(_ notification: Notification) { stopAll(); timer?.invalidate(); uiTimer?.invalidate(); deviceTimer?.invalidate() }
+    func applicationWillTerminate(_ notification: Notification) { stopAll(); timer?.invalidate(); uiTimer?.invalidate(); deviceTimer?.invalidate(); StreamPerformanceLog.shared.flush() }
+}
+
+final class StreamPerformanceLog {
+    static let shared = StreamPerformanceLog()
+    private let directory: URL
+    private let queue = DispatchQueue(label: "Pulsar.performanceLog", qos: .utility)
+    init(directory: URL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Pulsar", isDirectory: true)) { self.directory = directory }
+    func record(_ fields: [String: Any]) {
+        let captured = Date().timeIntervalSince1970
+        queue.async {
+            var row = fields; row["time"] = captured; row["pid"] = ProcessInfo.processInfo.processIdentifier
+            guard let data = try? JSONSerialization.data(withJSONObject: row, options: [.sortedKeys]) else { return }
+            let file = self.directory.appendingPathComponent("performance.jsonl"), previous = self.directory.appendingPathComponent("performance.previous.jsonl")
+            let fm = FileManager.default
+            do {
+                try fm.createDirectory(at: self.directory, withIntermediateDirectories: true)
+                let lock = open(self.directory.appendingPathComponent("performance.lock").path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
+                guard lock >= 0 else { return }
+                defer { flock(lock, LOCK_UN); Darwin.close(lock) }
+                guard flock(lock, LOCK_EX) == 0 else { return }
+
+                if let size = (try? fm.attributesOfItem(atPath: file.path)[.size]) as? NSNumber, size.intValue >= 1_048_576 {
+                    if fm.fileExists(atPath: previous.path) { try fm.removeItem(at: previous) }
+                    try fm.moveItem(at: file, to: previous)
+                }
+                if !fm.fileExists(atPath: file.path) { fm.createFile(atPath: file.path, contents: nil) }
+                let handle = try FileHandle(forWritingTo: file)
+                defer { try? handle.close() }
+                try handle.seekToEnd(); try handle.write(contentsOf: data + Data("\n".utf8))
+            } catch { return }
+        }
+    }
+    func flush() { queue.sync {} }
 }

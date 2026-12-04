@@ -11,7 +11,7 @@ func keyframeInterval(fps: Int, onDemand: Bool) -> (frames: Int, seconds: Int) {
     onDemand ? (fps * 60, 60) : (fps * 2, 2)
 }
 enum EncodedFrame { case message(Data), dropped, failed }
-// Pure, called once per second per stream. Ceiling is the user's 비트레이트 setting.
+// Called once per second per stream. ACK peers use a share of the connection's bitrate ceiling.
 // Congestion: frames skipped because two were already in flight, encoder-output -> send-done time
 // over three frame intervals, or RTT above the 30 s minimum by max(20 ms, that minimum).
 // Congestion cuts 30% (then holds 2 s so the queue can drain); 5 calm seconds start +5% of the ceiling per second.
@@ -20,8 +20,8 @@ struct BitrateController {
     private(set) var target: Int
     private var calm = 0, hold = 0
     private var rtts = [Double]()
-    init(ceilingBps: Int) {
-        ceiling = ceilingBps; floor = min(ceilingBps, max(2_000_000, ceilingBps / 4)); target = ceilingBps
+    init(ceilingBps: Int, floorBps: Int = 500_000) {
+        ceiling = ceilingBps; floor = min(ceilingBps, max(100_000, floorBps)); target = ceilingBps
     }
     // Returns true when the target changed.
     mutating func update(skipped: Int, sendMs: Double?, rttMs: Double?, frameMs: Double) -> Bool {
@@ -188,7 +188,7 @@ final class VirtualDisplay {
 
 final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     var stream: SCStream?
-    // The completion must be called once the frame has been handed to the network.
+    // Complete once the encoded output is released by the network or canceled before sending.
     var onFrame: ((Data, @escaping () -> Void) -> Void)?
     var onError: ((String) -> Void)?
     var rect = CGRect.zero
@@ -211,19 +211,26 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var ceilingBps = 0, fps = 30
     private var skippedSinceFrame = 0, skippedThisSecond = 0
     private var sendMsSum = 0.0, sendCount = 0
+    private var feedbackWarmupTicks = 2
     func requestKeyframe() { queue.async { self.needsKeyframe = true } }
-    // Called once per second on main with the newest timed-ping RTT, if one arrived.
-    func tick(rttMs: Double?) {
+    // Called on main once per second; deliveryMs is ACK delay above the path minimum, not propagation RTT.
+    func tick(rttMs: Double?, deliveryMs: Double? = nil) {
         queue.async {
             let skipped = self.skippedThisSecond, send = self.sendCount > 0 ? self.sendMsSum / Double(self.sendCount) : nil
+            StreamPerformanceLog.shared.record(["side": "host", "stream": self.streamIndex.map(Int.init) ?? 0, "fps": self.fps,
+                "skipped": skipped, "sentFrames": self.sendCount, "encodeToSendMs": send ?? NSNull(), "deliveryCongestionMs": deliveryMs ?? NSNull(),
+                "targetBps": self.bitrate?.target ?? self.ceilingBps, "inFlight": self.inFlight])
             self.skippedThisSecond = 0; self.sendMsSum = 0; self.sendCount = 0
-            if self.bitrate?.update(skipped: skipped, sendMs: send, rttMs: rttMs, frameMs: 1000 / Double(self.fps)) == true, let b = self.bitrate {
+            // Initial encoder/keyframe admission can skip frames on an otherwise idle link.
+            let warmingUp = deliveryMs != nil && self.feedbackWarmupTicks > 0
+            if self.feedbackWarmupTicks > 0 { self.feedbackWarmupTicks -= 1 }
+            if self.bitrate?.update(skipped: warmingUp ? 0 : skipped, sendMs: warmingUp ? 0 : (deliveryMs ?? send), rttMs: deliveryMs == nil ? rttMs : nil, frameMs: 1000 / Double(self.fps)) == true, let b = self.bitrate {
                 self.encoder?.setBitrate(b.target)
             }
         }
     }
     // `targetDisplayID` nil captures the main display. A virtual target may need a moment to report its mode.
-    @MainActor func start(request: QualityRequest? = nil, targetDisplayID: CGDirectDisplayID? = nil, isVirtual: Bool = false, fallbackPixelSize: (Int, Int)? = nil) async throws -> EffectiveQuality {
+    @MainActor func start(request: QualityRequest? = nil, targetDisplayID: CGDirectDisplayID? = nil, isVirtual: Bool = false, fallbackPixelSize: (Int, Int)? = nil, bitrateCeilingBps: Int? = nil, bitrateFloorBps: Int = 500_000) async throws -> EffectiveQuality {
         guard !stopped else { throw WireError.invalid }
         let display: SCDisplay
         if let targetDisplayID {
@@ -272,10 +279,12 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             let adaptive = request?.adaptive == true
             queue.sync {
                 self.encoder = encoder; self.needsKeyframe = true; self.inFlight = 0
-                self.timing = actual.timing; self.fps = actual.fps.rawValue; self.ceilingBps = actual.bitrateMbps * 1_000_000
-                self.bitrate = adaptive ? BitrateController(ceilingBps: self.ceilingBps) : nil
+                self.timing = actual.timing; self.fps = actual.fps.rawValue; self.ceilingBps = bitrateCeilingBps ?? actual.bitrateMbps * 1_000_000
+                self.bitrate = adaptive ? BitrateController(ceilingBps: self.ceilingBps, floorBps: bitrateFloorBps) : nil
+                self.feedbackWarmupTicks = 2
                 self.skippedSinceFrame = 0; self.skippedThisSecond = 0; self.sendMsSum = 0; self.sendCount = 0
             }
+            if let bitrateCeilingBps { encoder.setBitrate(bitrateCeilingBps) }
             let s = SCStream(filter: SCContentFilter(display: display, excludingWindows: []), configuration: config, delegate: self)
             try s.addStreamOutput(self, type: .screen, sampleHandlerQueue: queue)
             stream = s; active = true

@@ -6,6 +6,101 @@ import CoreGraphics
 import VideoToolbox
 import AppKit
 
+// Parser framing and retained-storage regression checks. Pure: no displays, input, network or timing; streams stay near 20 MiB.
+// Asserts only public parser state (buffer.count and buffer.startIndex), never RSS or elapsed time.
+func performanceParserTests() {
+    let compactAt = 1_048_576
+    func header(_ n: UInt32) -> Data { withUnsafeBytes(of: n.bigEndian) { Data($0) } }
+    func feed(_ p: inout PacketParser, _ d: Data, _ m: String) -> [Data] {
+        guard let r = try? p.feed(d) else { preconditionFailure("parser rejected valid input: \(m)") }
+        return r
+    }
+    // 1. Long run of whole frames: every call drains the buffer, so it must reset to a fresh empty Data.
+    var whole = PacketParser()
+    for i in stride(from: 0, to: 250, by: 2) {
+        let a = Data(repeating: UInt8(i), count: 65_543), b = Data(repeating: UInt8(i + 1), count: 65_543)
+        let got = i % 4 == 0 ? feed(&whole, PacketParser.frame(a), "whole a") + feed(&whole, PacketParser.frame(b), "whole b") : feed(&whole, PacketParser.frame(a) + PacketParser.frame(b), "whole ab")
+        precondition(got == [a, b], "whole frames out of order at \(i)")
+        precondition(whole.buffer.isEmpty && whole.buffer.startIndex == 0, "empty buffer kept consumed prefix at \(i)")
+    }
+    // 2. Continuous fragmentation: odd chunk and frame sizes keep a partial frame buffered on most calls,
+    // so consumed bytes pile up past 1 MiB without the buffer ever emptying; startIndex must stay bounded.
+    func fragPayload(_ i: Int) -> Data {
+        var d = Data(repeating: UInt8(truncatingIfNeeded: i &* 37), count: 300_001 + (i % 7) * 1_000)
+        d.replaceSubrange(0..<4, with: header(UInt32(i)))
+        return d
+    }
+    var stream = Data(); for i in 0..<40 { stream += PacketParser.frame(fragPayload(i)) }
+    var frag = PacketParser(); var fragNext = 0, calls = 0, partialCalls = 0, fed = 0, runStart = 0, longestRun = 0
+    for start in stride(from: 0, to: stream.count, by: 65_537) {
+        let chunk = Data(stream[start..<min(stream.count, start + 65_537)]); fed += chunk.count; calls += 1
+        for packet in feed(&frag, chunk, "fragment \(start)") {
+            precondition(fragNext < 40 && packet == fragPayload(fragNext), "fragmented payload \(fragNext) mismatched")
+            fragNext += 1
+        }
+        precondition(frag.buffer.startIndex < compactAt, "consumed prefix not compacted: startIndex \(frag.buffer.startIndex)")
+        let consumed = fed - frag.buffer.count
+        if frag.buffer.isEmpty { precondition(frag.buffer.startIndex == 0); runStart = consumed } else { partialCalls += 1 }
+        longestRun = max(longestRun, consumed - runStart)
+    }
+    precondition(fragNext == 40 && frag.buffer.isEmpty && frag.buffer.startIndex == 0, "fragmented stream incomplete")
+    precondition(partialCalls * 2 > calls && longestRun >= compactAt, "fragmentation did not exercise a >1 MiB partial run")
+    stream = Data()
+    // 3. Maximum payload after a small frame, in odd 1 MiB+ chunks, so compaction happens mid-frame.
+    var big = PacketParser(); var bigGot = [Data](); let small = Data([9, 8, 7])
+    let full = PacketParser.frame(small) + PacketParser.frame(Data(repeating: 7, count: PacketParser.limit))
+    for start in stride(from: 0, to: full.count, by: compactAt + 3) {
+        bigGot += feed(&big, Data(full[start..<min(full.count, start + compactAt + 3)]), "max \(start)")
+        precondition(big.buffer.startIndex < compactAt, "max payload startIndex unbounded")
+    }
+    precondition(bigGot.count == 2 && bigGot[0] == small && bigGot[1].count == PacketParser.limit && bigGot[1] == full.dropFirst(small.count + 8), "max payload mismatched")
+    precondition(big.buffer.isEmpty && big.buffer.startIndex == 0)
+    bigGot = []
+    // 4. Invalid lengths still throw after earlier consumption, including a header split across calls.
+    for bad: UInt32 in [0, UInt32(PacketParser.limit + 1), .max] {
+        var p = PacketParser()
+        precondition(feed(&p, PacketParser.frame(small) + header(4)[0..<2], "before bad") == [small])
+        precondition((try? p.feed(Data([0, 4]))) == [], "split valid header not buffered")
+        precondition((try? p.feed(Data([1, 2, 3, 4]) + header(bad))) == nil, "bad length \(bad) accepted after consumption")
+        var q = PacketParser(); precondition(feed(&q, header(bad)[0..<3], "bad partial header") == [])
+        precondition((try? q.feed(header(bad)[3..<4])) == nil, "split bad length \(bad) accepted")
+    }
+    var atLimit = PacketParser(); precondition(feed(&atLimit, header(UInt32(PacketParser.limit)) + Data([1]), "limit header") == [])
+    // 5. The buffer cap counts logical bytes: a parser with a consumed (uncompacted) prefix accepts and rejects
+    // exactly the same sizes as a fresh one. Partial = limit header + limit-1 bytes; the tail completes it and
+    // leaves a valid partial next frame, so limit + 65540 total is the largest accepted buffer.
+    let partial = header(UInt32(PacketParser.limit)) + Data(repeating: 5, count: PacketParser.limit - 1)
+    for prefixed in [false, true] {
+        var p = PacketParser()
+        precondition(feed(&p, prefixed ? PacketParser.frame(small) + partial : partial, "limit partial") == (prefixed ? [small] : []))
+        precondition(p.buffer.count == PacketParser.limit + 3 && p.buffer.startIndex < compactAt)
+        let tail = Data([5]) + header(100_000) + Data(repeating: 6, count: 65_532)
+        precondition((try? p.feed(tail + Data([6]))) == nil, "over-limit buffer accepted (prefixed \(prefixed))")
+        precondition(p.buffer.count == PacketParser.limit + 3, "rejected feed mutated buffer")
+        let got = feed(&p, tail, "exact limit (prefixed \(prefixed))")
+        precondition(got.count == 1 && got[0].count == PacketParser.limit && p.buffer.count == 65_536 && p.buffer.startIndex < compactAt)
+    }
+    print("PASS parser resets drained buffer, bounds consumed prefix while fragmented, keeps order, max payload, bad lengths and logical buffer limit")
+}
+
+func performanceRenderingTests() throws {
+    var pressure = RendererBackpressure()
+    precondition(!pressure.observe(ready: false, now: 0))
+    precondition(!pressure.observe(ready: false, now: 0.999))
+    precondition(pressure.observe(ready: false, now: 1.001))
+    precondition(!pressure.observe(ready: true, now: 1.2))
+    precondition(!pressure.observe(ready: false, now: 1.3))
+    pressure.reset(); precondition(!pressure.observe(ready: false, now: 1))
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent("Pulsar-performance-tests-" + UUID().uuidString)
+    let log = StreamPerformanceLog(directory: directory)
+    defer { log.flush(); try? FileManager.default.removeItem(at: directory) }
+    log.record(["side": "test", "frames": 60]); log.flush()
+    let bytes = try Data(contentsOf: directory.appendingPathComponent("performance.jsonl"))
+    let row = try JSONSerialization.jsonObject(with: bytes) as! [String: Any]
+    precondition(row["frames"] as? Int == 60 && row["pid"] as? Int == Int(ProcessInfo.processInfo.processIdentifier) && row["time"] is Double)
+    print("PASS renderer pressure timeout, readiness recovery and asynchronous performance log write")
+}
+
 func runSelfTests() {
     do {
         let token = try ConnectionCode.randomToken()
@@ -24,6 +119,7 @@ func runSelfTests() {
         for start in stride(from: 0, to: full.count, by: 65536) { result += try large.feed(Data(full[start..<min(full.count, start + 65536)])) }
         precondition(result == [maxPayload])
         print("PASS framing split packets, coalesced packets, maximum payload and bad lengths")
+        performanceParserTests()
         precondition(InputMessage(kind: .move, x: 0, y: 1).valid)
         precondition(!InputMessage(kind: .move, x: .nan).valid && !InputMessage(kind: .move, x: 1.1).valid)
         let rect = CGRect(x: -1440, y: 120, width: 1440, height: 900)
@@ -1010,7 +1106,7 @@ func latencyTests() throws {
     print("PASS timed ping/pong [3][kind][UInt64]: roundtrip, plain [3] keepalive left for 0.8/0.9 peers, wrong kind/length rejected, future/stale stamps ignored")
 
     var c = BitrateController(ceilingBps: 20_000_000)
-    require(c.floor == 5_000_000 && BitrateController(ceilingBps: 5_000_000).floor == 2_000_000 && BitrateController(ceilingBps: 1_500_000).floor == 1_500_000, "floors")
+    require(c.floor == 500_000 && BitrateController(ceilingBps: 5_000_000).floor == 500_000 && BitrateController(ceilingBps: 250_000).floor == 250_000, "floors")
     var changes = 0
     for _ in 0..<120 { if c.update(skipped: 1, sendMs: 10, rttMs: 10 + Double.random(in: 0...8), frameMs: 16.7) { changes += 1 } }
     require(changes == 0 && c.target == 20_000_000, "steady link never changes target (\(changes))")
@@ -1018,20 +1114,20 @@ func latencyTests() throws {
     require(!c.update(skipped: 5, sendMs: 10, rttMs: 10, frameMs: 16.7) && !c.update(skipped: 5, sendMs: 10, rttMs: 10, frameMs: 16.7), "2 s hold after a cut")
     require(c.update(skipped: 0, sendMs: 10, rttMs: 45, frameMs: 16.7) && c.target == 9_800_000, "RTT rise over base+20 ms cuts")
     var path = [c.target]
-    for _ in 0..<12 { _ = c.update(skipped: 0, sendMs: 80, rttMs: 10, frameMs: 16.7); path.append(c.target) }
-    require(c.target == 5_000_000 && path.allSatisfy { $0 >= 5_000_000 } && zip(path, path.dropFirst()).allSatisfy { $1 <= $0 }, "send latency drives down to floor, never below \(path)")
+    for _ in 0..<36 { _ = c.update(skipped: 0, sendMs: 80, rttMs: 10, frameMs: 16.7); path.append(c.target) }
+    require(c.target == 500_000 && path.allSatisfy { $0 >= 500_000 } && zip(path, path.dropFirst()).allSatisfy { $1 <= $0 }, "send latency drives down to floor, never below \(path)")
     var calm = [Int]()
     for _ in 0..<40 { _ = c.update(skipped: 0, sendMs: 5, rttMs: 28, frameMs: 16.7); calm.append(c.target) }
-    require(calm.prefix(4).allSatisfy { $0 == 5_000_000 } && calm[4] == 6_000_000 && c.target == 20_000_000 && calm.allSatisfy { $0 <= 20_000_000 } && zip(calm, calm.dropFirst()).allSatisfy { $1 >= $0 }, "recovers +1 Mbps/s after 5 calm s, capped \(calm)")
+    require(calm.prefix(4).allSatisfy { $0 == 500_000 } && calm[4] == 1_500_000 && c.target == 20_000_000 && calm.allSatisfy { $0 <= 20_000_000 } && zip(calm, calm.dropFirst()).allSatisfy { $1 >= $0 }, "recovers +1 Mbps/s after 5 calm s, capped \(calm)")
     changes = 0
     for _ in 0..<60 { if c.update(skipped: 0, sendMs: 5, rttMs: 28, frameMs: 16.7) { changes += 1 } }
     require(changes == 0, "steady after recovery")
-    print("PASS bitrate controller 20 Mbps: floor 5 (2 for 5 Mbps), steady link 120 s unchanged, skips/RTT rise/send latency cut 30% with 2 s hold down to the floor, recovers +1 Mbps/s after 5 calm s to the ceiling and stays")
+    print("PASS bitrate controller 20 Mbps: floor 0.5 Mbps, steady link 120 s unchanged, skips/RTT rise/send latency cut 30% with 2 s hold down to the floor, recovers +1 Mbps/s after 5 calm s to the ceiling and stays")
 
     var stats = LiveStats(); stats.rttMs = 12.4
     stats.add(FrameTiming(encodeMs: 4.2, skipped: 0, bitrateBps: 20_000_000), displayMs: 2.1); stats.add(FrameTiming(encodeMs: 3.8, skipped: 1, bitrateBps: 18_000_000), displayMs: 1.9)
     let overlay = stats.text(fps: 60, mbps: 18.24, timing: true)
-    require(overlay == "60fps · 18.2/18Mbps · 왕복 12ms · 인코딩 4ms · 표시 2ms · 건너뜀 1" && LiveStats().text(fps: 30, mbps: 1.25, timing: false) == "30 fps  ·  1.2 Mbps", "overlay \(overlay)")
+    require(overlay == "60fps · 18.2/18Mbps · 왕복 12ms · 인코딩 4ms · 수신 2ms · 건너뜀 1" && LiveStats().text(fps: 30, mbps: 1.25, timing: false) == "30 fps  ·  1.2 Mbps", "overlay \(overlay)")
     print("PASS overlay: \(overlay); 0.9 host keeps the fps/Mbps line")
 
     let aspect = Viewer(frame: NSRect(x: 0, y: 0, width: 1000, height: 1000)); aspect.videoSize = CGSize(width: 2560, height: 1440); aspect.layout()
@@ -1252,4 +1348,131 @@ func scrollAndStandardCursorTests() {
     let big = custom.cursor(scale: 1.5)!, rep = big.image.representations.first as? NSBitmapImageRep
     precondition(big.image.size.width == 30 && rep?.pixelsWide == 60 && big.hotSpot == NSPoint(x: 3, y: 4.5), "FAIL custom cursor density")
     print("PASS wheel: notched wheel posts line deltas, trackpad pixels keep fractions and are continuous; \(standardCursors.count) standard cursors matched and shown natively; custom cursor scaled at 2x pixels")
+}
+
+// Pure FrameAck / negotiation / VideoSendWindow / VideoReceiveLedger tests. No sockets, injected clock.
+func videoFlowTests() {
+    // FrameAck wire: exactly [14][UInt64 BE]; anything else rejected.
+    let w = FrameAck.wire(0x0102_0304_0506_0708)
+    precondition(w == Data([14, 1, 2, 3, 4, 5, 6, 7, 8]) && FrameAck.decode(w) == 0x0102_0304_0506_0708)
+    precondition(FrameAck.decode(FrameAck.wire(.max)) == .max && FrameAck.decode(FrameAck.wire(0)) == 0)
+    precondition(FrameAck.decode(Data([14, 0, 0, 0, 0, 0, 0, 1])) == nil && FrameAck.decode(Data([14] + [UInt8](repeating: 0, count: 9))) == nil)
+    precondition(FrameAck.decode(Data([13, 0, 0, 0, 0, 0, 0, 0, 1])) == nil && FrameAck.decode(Data()) == nil)
+    precondition(FrameAck.decode(Data([0, 14, 0, 0, 0, 0, 0, 0, 0, 5]).dropFirst()) == 5, "sliced data")
+
+    // Negotiation: old JSON decodes without ack, new viewers ask, the host echoes only what was asked.
+    let oldReq = Data([QualityRequest.messageType]) + Data(#"{"codec":"auto","chroma":"420","bitrate":0,"maxResolution":"1080p","fps":30,"hevcDecode":true}"#.utf8)
+    precondition(QualityRequest.decodeWire(oldReq)?.ack == nil)
+    let manual = QualityRequest(codec: .auto, chroma: .yuv420, bitrate: .auto, maxResolution: .p1080, fps: .fps30, hevcDecode: true)
+    precondition(manual.ack == nil && EffectiveQuality.resolve(manual, hostHEVCEncode: true).ack == false)
+    let show = String(repeating: "A", count: 64)
+    let four = (0..<4).map { ClientScreen(id: $0, isMain: $0 == 0, x: -12345.5 + Double($0) * 3840, y: -2160.25, width: 3840, height: 2160,
+                                          pixelWidth: 7680, pixelHeight: 4320, scale: 2, show: show) }
+    let req = StreamQualityPreferences().request(hevcDecode: true, virtualDisplay: VirtualDisplayRequest(enabled: true, width: 6016, height: 3384, scale: 2),
+                                                 screens: four, dockGesture: String(repeating: "B", count: 32))
+    precondition(req.ack == true && req.wireMessage().count <= QualityRequest.maxWireBytes, "four-screen request \(req.wireMessage().count) bytes")
+    precondition(QualityRequest.decodeWire(req.wireMessage()) == req)
+    let oldEff = Data([EffectiveQuality.messageType]) + Data(#"{"codec":"h264","chroma":"420","bitrateMbps":8,"maxResolution":"1080p","fps":30}"#.utf8)
+    precondition(EffectiveQuality.decodeWire(oldEff)?.ack == false)
+    var eff = EffectiveQuality.resolve(req, hostHEVCEncode: true, virtualDisplay: true, hostBuild: String(repeating: "B", count: 32), hostDockGesture: true)
+    eff.priority = .quality
+    precondition(eff.ack && eff.wireMessage().count <= EffectiveQuality.maxWireBytes && EffectiveQuality.decodeWire(eff.wireMessage()) == eff)
+    precondition(EffectiveQuality.legacyDefaults.ack == false)
+
+    let ms: UInt64 = 1_000_000
+    // Cadence: 60 fps per stream at 40/100/200 ms RTT, 1 and 4 streams, frames sized to the bitrate.
+    // ACKs arrive one RTT after each send; after the first second nothing may wait in the queue.
+    for rtt in [40, 100, 200] as [UInt64] {
+        for streams in [1, 4] {
+            let fps = 60, bitrate = 20_000_000
+            let size = bitrate / 8 / (fps * streams) + 4
+            var win = VideoSendWindow(fps: fps, streams: streams, bitrateBps: bitrate, now: 0)
+            var sentAt = [UInt64](), queue = 0, lateWaits = 0, produced = 0
+            var t: UInt64 = 0
+            while t < 10_000 * ms {
+                let due = sentAt.prefix { $0 + rtt * ms <= t }.count
+                if due > Int(win.acked) { precondition(win.acknowledge(UInt64(due), now: t)) }
+                while produced * 1000 / (fps * streams) <= Int(t / ms) { queue += 1; produced += 1 }
+                while queue > 0, win.canSend(size) { win.register(size, now: t); sentAt.append(t); queue -= 1 }
+                if queue > 0 && t > 1000 * ms { lateWaits += 1 }
+                t += ms
+            }
+            precondition(lateWaits == 0, "rtt \(rtt) streams \(streams) waited \(lateWaits) ms budget \(win.frameBudget)/\(win.byteBudget)")
+            precondition(win.minimumRttNs.map { $0 / ms } == rtt && win.congestionNs(now: t) < 20 * ms, "congestion at pure propagation")
+        }
+    }
+
+    // Frame bound with tiny frames: seed RTT 200 ms, 60 fps -> ceil(60 * 0.2333) + 1 = 15; 4 streams -> 57; clamps 4...64.
+    var tiny = VideoSendWindow(fps: 60, streams: 1, bitrateBps: 50_000_000, now: 0)
+    while tiny.canSend(100) { tiny.register(100, now: 0) }
+    precondition(tiny.outstandingFrames == 15 && tiny.frameBudget == 15)
+    precondition(VideoSendWindow(fps: 60, streams: 4, bitrateBps: 1, now: 0).frameBudget == 57)
+    precondition(VideoSendWindow(fps: 60, streams: 8, bitrateBps: 1, now: 0).frameBudget == 64)
+    var fast = VideoSendWindow(fps: 30, streams: 1, bitrateBps: 1, now: 0)
+    fast.register(10, now: 0); precondition(fast.acknowledge(1, now: 1 * ms) && fast.frameBudget == 4 && fast.byteBudget == 128 * 1024)
+
+    // Verify the base byte bound separately from the encoder-authorized burst allowance.
+    var bytes = VideoSendWindow(fps: 60, streams: 1, bitrateBps: 8_000_000, burstMultiplier: 1, now: 0)
+    precondition(VideoSendWindow(fps: 60, streams: 1, bitrateBps: 8_000_000, now: 0).byteBudget == 375_000)
+    precondition(VideoSendWindow(fps: 60, streams: 1, bitrateBps: 8_000_000, burstMultiplier: 2.5, now: 0).byteBudget == 625_000)
+    precondition(bytes.byteBudget == 250_000)
+    bytes.register(100_000, now: 0); bytes.register(100_000, now: 0)
+    precondition(!bytes.canSend(60_000) && bytes.canSend(50_000) && bytes.outstandingBytes == 200_000)
+    precondition(VideoSendWindow(fps: 60, streams: 1, bitrateBps: 1_000_000_000, now: 0).byteBudget == 2 * 1024 * 1024)
+
+    // Oversized: only into an empty ledger, and nothing else until it is acknowledged.
+    var big = VideoSendWindow(fps: 60, streams: 1, bitrateBps: 8_000_000, now: 0)
+    big.register(1000, now: 0)
+    precondition(!big.canSend(1_000_000))
+    precondition(big.acknowledge(1, now: 50 * ms) && big.canSend(1_000_000) && big.canSend(VideoSendWindow.maxWireFrame) && !big.canSend(VideoSendWindow.maxWireFrame + 1))
+    big.register(1_000_000, now: 60 * ms)
+    precondition(!big.canSend(5) && big.metrics(queued: 1, headBytes: 5, now: 60 * ms).ledgerFull)
+    precondition(big.acknowledge(2, now: 200 * ms) && big.canSend(5) && big.outstandingBytes == 0)
+
+    // ACK rules: equal is a no-op, backwards and beyond-sent are violations.
+    var acks = VideoSendWindow(fps: 60, streams: 1, bitrateBps: 8_000_000, now: 0)
+    for _ in 0..<3 { acks.register(10, now: 0) }
+    precondition(acks.acknowledge(0, now: 1 * ms) && acks.acknowledge(2, now: 10 * ms) && acks.acknowledge(2, now: 11 * ms))
+    precondition(!acks.acknowledge(1, now: 12 * ms) && !acks.acknowledge(4, now: 12 * ms) && acks.acked == 2 && acks.outstandingFrames == 1)
+
+    // Metrics: congestion is excess over the minimum, and the oldest frame's age past the minimum.
+    var c = VideoSendWindow(fps: 60, streams: 1, bitrateBps: 8_000_000, now: 0)
+    c.register(10, now: 0); precondition(c.acknowledge(1, now: 40 * ms))
+    c.register(10, now: 100 * ms); precondition(c.acknowledge(2, now: 240 * ms))
+    let m = c.metrics(queued: 0, headBytes: nil, now: 250 * ms)
+    precondition(m.minimumRttMs == 40 && m.congestionMs == 100 && !m.ledgerFull && m.outstandingFrames == 0)
+    c.register(10, now: 300 * ms)
+    precondition(c.metrics(queued: 0, headBytes: nil, now: 2000 * ms).congestionMs == 1660)
+
+    // Stall: unacknowledged for 10 s from the later of the send and the last progress.
+    var s = VideoSendWindow(fps: 60, streams: 1, bitrateBps: 8_000_000, now: 0)
+    precondition(!s.stalled(now: 20_000 * ms))
+    s.register(10, now: 1000 * ms)
+    precondition(!s.stalled(now: 10_999 * ms) && s.stalled(now: 11_000 * ms))
+    precondition(s.acknowledge(1, now: 11_000 * ms) && !s.stalled(now: 30_000 * ms))
+
+    // Viewer: out-of-order consumption across screens advances only the contiguous prefix.
+    var r = VideoReceiveLedger()
+    let a = r.receive(), b = r.receive(), d = r.receive()
+    precondition(r.complete(b) && r.consumed == 0 && r.complete(a) && r.consumed == 2 && r.complete(a) && r.complete(99) && r.consumed == 2)
+    precondition(r.complete(d) && r.consumed == 3 && r.received == 3)
+    var held = VideoReceiveLedger(); _ = held.receive()
+    var ok = true
+    for _ in 0..<VideoReceiveLedger.maxHeld + 1 { ok = held.complete(held.receive()) }
+    precondition(!ok && held.consumed == 0, "held frame must bound the completed set")
+    // A healthy WAN must sustain encoder-authorized bursts without mistaking them for congestion.
+    for multiplier in [1.5, 2.5] {
+        for rtt: UInt64 in [40_000_000, 100_000_000, 200_000_000] {
+            var burst = VideoSendWindow(fps: 60, streams: 1, bitrateBps: 20_000_000, burstMultiplier: multiplier, now: 0)
+            var arrivals = [(at: UInt64, count: UInt64)](), skipped = 0
+            for frame in 0..<600 {
+                let now = UInt64(frame) * 16_666_667
+                while let head = arrivals.first, head.at <= now { precondition(burst.acknowledge(head.count, now: now)); arrivals.removeFirst() }
+                let bytes = Int(Double(20_000_000) / 8 / 60 * multiplier)
+                if burst.canSend(bytes) { burst.register(bytes, now: now); arrivals.append((now + rtt, burst.sent)) } else { skipped += 1 }
+            }
+            precondition(skipped == 0, "authorized burst throttled on healthy WAN: \(multiplier), \(rtt), \(skipped)")
+        }
+    }
+    print("PASS FrameAck wire, ack negotiation and four-screen size, ACK window cadence at 40/100/200 ms, frame/byte/oversized bounds, ACK violations, contiguous consumption")
 }
