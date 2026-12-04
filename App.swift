@@ -447,11 +447,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             let rtt = self.hostRtt; self.hostRtt = nil
             let feedback = self.host.active?.videoMetrics
-            for s in self.streams { s.capture.tick(rttMs: rtt, deliveryMs: feedback?.congestionMs) }
+            for s in self.streams { s.capture.tick(rttMs: rtt, deliveryMs: feedback?.pressureMs, peakDeliveryMs: feedback?.congestionMs) }
             if let feedback {
                 StreamPerformanceLog.shared.record(["side": "transport", "outstandingFrames": feedback.outstandingFrames,
                     "outstandingBytes": feedback.outstandingBytes, "queuedFrames": feedback.queuedFrames,
-                    "congestionMs": feedback.congestionMs, "minimumRttMs": feedback.minimumRttMs ?? NSNull(), "ledgerFull": feedback.ledgerFull])
+                    "congestionMs": feedback.congestionMs, "pressureMs": feedback.pressureMs, "minimumRttMs": feedback.minimumRttMs ?? NSNull(), "ledgerFull": feedback.ledgerFull])
             }
             if let p = self.outbound, p.ready {
                 if Date().timeIntervalSince(p.lastReceive) > ViewerSession.silenceLimit { p.close() } else { p.send(self.hostTiming ? TimedPing.ping(TimedPing.now()) : Data([3])) }

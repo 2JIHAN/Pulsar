@@ -24,14 +24,18 @@ struct BitrateController {
         ceiling = ceilingBps; floor = min(ceilingBps, max(100_000, floorBps)); target = ceilingBps
     }
     // Returns true when the target changed.
-    mutating func update(skipped: Int, sendMs: Double?, rttMs: Double?, frameMs: Double) -> Bool {
+    mutating func update(skipped: Int, sendMs: Double?, rttMs: Double?, frameMs: Double, deliveryMs: Double? = nil) -> Bool {
         var rttRise = false
         if let r = rttMs {
             rtts.append(r); if rtts.count > 30 { rtts.removeFirst() }
             let base = rtts.min()!
             rttRise = r > base + max(20, base)
         }
-        let congested = skipped >= 2 || rttRise || (sendMs ?? 0) > 3 * frameMs
+        // ACK delay also includes viewer scheduling. Cut only when sustained delay
+        // coincides with actual capture backpressure, not for one late ACK.
+        let congested: Bool
+        if let deliveryMs { congested = skipped >= 2 && deliveryMs > 3 * frameMs }
+        else { congested = skipped >= 2 || rttRise || (sendMs ?? 0) > 3 * frameMs }
         let old = target, held = hold > 0
         if held { hold -= 1 }
         if congested {
@@ -214,17 +218,17 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var feedbackWarmupTicks = 2
     func requestKeyframe() { queue.async { self.needsKeyframe = true } }
     // Called on main once per second; deliveryMs is ACK delay above the path minimum, not propagation RTT.
-    func tick(rttMs: Double?, deliveryMs: Double? = nil) {
+    func tick(rttMs: Double?, deliveryMs: Double? = nil, peakDeliveryMs: Double? = nil) {
         queue.async {
             let skipped = self.skippedThisSecond, send = self.sendCount > 0 ? self.sendMsSum / Double(self.sendCount) : nil
             StreamPerformanceLog.shared.record(["side": "host", "stream": self.streamIndex.map(Int.init) ?? 0, "fps": self.fps,
-                "skipped": skipped, "sentFrames": self.sendCount, "encodeToSendMs": send ?? NSNull(), "deliveryCongestionMs": deliveryMs ?? NSNull(),
+                "skipped": skipped, "sentFrames": self.sendCount, "encodeToSendMs": send ?? NSNull(), "deliveryCongestionMs": peakDeliveryMs ?? deliveryMs ?? NSNull(), "deliveryPressureMs": deliveryMs ?? NSNull(),
                 "targetBps": self.bitrate?.target ?? self.ceilingBps, "inFlight": self.inFlight])
             self.skippedThisSecond = 0; self.sendMsSum = 0; self.sendCount = 0
             // Initial encoder/keyframe admission can skip frames on an otherwise idle link.
             let warmingUp = deliveryMs != nil && self.feedbackWarmupTicks > 0
             if self.feedbackWarmupTicks > 0 { self.feedbackWarmupTicks -= 1 }
-            if self.bitrate?.update(skipped: warmingUp ? 0 : skipped, sendMs: warmingUp ? 0 : (deliveryMs ?? send), rttMs: deliveryMs == nil ? rttMs : nil, frameMs: 1000 / Double(self.fps)) == true, let b = self.bitrate {
+            if self.bitrate?.update(skipped: warmingUp ? 0 : skipped, sendMs: send, rttMs: deliveryMs == nil ? rttMs : nil, frameMs: 1000 / Double(self.fps), deliveryMs: warmingUp ? 0 : deliveryMs) == true, let b = self.bitrate {
                 self.encoder?.setBitrate(b.target)
             }
         }
@@ -290,6 +294,11 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             stream = s; active = true
             do {
                 try await s.startCapture()
+                StreamPerformanceLog.shared.record(["side": "configuration", "stream": self.streamIndex.map(Int.init) ?? 0,
+                    "width": scaled.width, "height": scaled.height, "codec": String(describing: actual.codec),
+                    "chroma": String(describing: actual.chroma), "fps": actual.fps.rawValue,
+                    "ceilingBps": self.ceilingBps, "adaptive": adaptive,
+                    "priority": actual.priority.map { String(describing: $0) } ?? "legacy"])
                 if stopped { try? await s.stopCapture(); throw WireError.invalid }
                 return actual
             } catch {

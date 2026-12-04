@@ -552,6 +552,7 @@ final class HostReplacementTest {
             if self.events == ["active"] {
                 let s = self.client(); self.second = s
                 s.onClose = { print("FAIL replacing client closed"); exit(1) }
+                s.onReady = { self.check() }
                 s.start()
             }
             self.check()
@@ -565,7 +566,7 @@ final class HostReplacementTest {
         listener.start(queue: .main)
     }
     func check() {
-        guard firstClosed, events == ["active", "inactive", "active"] else { return }
+        guard firstClosed, second?.ready == true, events == ["active", "inactive", "active"] else { return }
         guard host.peers.count == 1, host.active === host.peers.first, host.active?.ready == true, second?.ready == true else { print("FAIL host replacement state"); exit(1) }
         print("PASS host accepts a second authenticated viewer, closes the first and keeps one active peer")
         tailnet = TailnetHostTest(); tailnet!.start()
@@ -1124,6 +1125,25 @@ func latencyTests() throws {
     require(changes == 0, "steady after recovery")
     print("PASS bitrate controller 20 Mbps: floor 0.5 Mbps, steady link 120 s unchanged, skips/RTT rise/send latency cut 30% with 2 s hold down to the floor, recovers +1 Mbps/s after 5 calm s to the ceiling and stays")
 
+    for fps in [30, 60] {
+        var jitter = BitrateController(ceilingBps: 10_000_000)
+        for _ in 0..<60 {
+            _ = jitter.update(skipped: 3, sendMs: 200, rttMs: nil, frameMs: 1000 / Double(fps), deliveryMs: 0)
+        }
+        require(jitter.target == 10_000_000, "isolated ACK jitter with a few skips preserves quality at \(fps)fps")
+        for _ in 0..<30 {
+            _ = jitter.update(skipped: 0, sendMs: nil, rttMs: nil, frameMs: 1000 / Double(fps), deliveryMs: 300)
+        }
+        require(jitter.target == 10_000_000, "ACK delay without backpressure preserves quality at \(fps)fps")
+        _ = jitter.update(skipped: 3, sendMs: nil, rttMs: nil, frameMs: 1000 / Double(fps), deliveryMs: 200)
+        require(jitter.target == 7_000_000, "sustained delay plus backpressure reduces bitrate at \(fps)fps")
+        for _ in 0..<30 {
+            _ = jitter.update(skipped: 60, sendMs: nil, rttMs: nil, frameMs: 1000 / Double(fps), deliveryMs: 0)
+        }
+        require(jitter.target == 10_000_000, "zero delivery pressure restores quality at \(fps)fps")
+    }
+    print("PASS ACK-aware adaptation: isolated jitter, delay without pressure, sustained congestion, loss of feedback and recovery")
+
     var stats = LiveStats(); stats.rttMs = 12.4
     stats.add(FrameTiming(encodeMs: 4.2, skipped: 0, bitrateBps: 20_000_000), displayMs: 2.1); stats.add(FrameTiming(encodeMs: 3.8, skipped: 1, bitrateBps: 18_000_000), displayMs: 1.9)
     let overlay = stats.text(fps: 60, mbps: 18.24, timing: true)
@@ -1450,6 +1470,25 @@ func videoFlowTests() {
     s.register(10, now: 1000 * ms)
     precondition(!s.stalled(now: 10_999 * ms) && s.stalled(now: 11_000 * ms))
     precondition(s.acknowledge(1, now: 11_000 * ms) && !s.stalled(now: 30_000 * ms))
+
+    var jitterWindow = VideoSendWindow(fps: 30, streams: 1, bitrateBps: 10_000_000, now: 0)
+    for i in 0..<19 {
+        let at = UInt64(i) * 50 * ms
+        jitterWindow.register(100, now: at)
+        precondition(jitterWindow.acknowledge(jitterWindow.sent, now: at + 10 * ms))
+    }
+    jitterWindow.register(100, now: 950 * ms)
+    precondition(jitterWindow.acknowledge(jitterWindow.sent, now: 1080 * ms))
+    precondition(jitterWindow.congestionNs(now: 1080 * ms) == 120 * ms && jitterWindow.pressureNs(now: 1080 * ms) == 0)
+    for i in 1...12 {
+        let at = (1100 + UInt64(i) * 150) * ms
+        jitterWindow.register(100, now: at)
+        precondition(jitterWindow.acknowledge(jitterWindow.sent, now: at + 130 * ms))
+    }
+    precondition(jitterWindow.pressureNs(now: 3030 * ms) == 120 * ms)
+    precondition(jitterWindow.pressureNs(now: 5000 * ms) == 0)
+    jitterWindow.register(100, now: 5000 * ms)
+    precondition(jitterWindow.pressureNs(now: 6500 * ms) == 1490 * ms)
 
     // Viewer: out-of-order consumption across screens advances only the contiguous prefix.
     var r = VideoReceiveLedger()

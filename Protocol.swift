@@ -264,6 +264,8 @@ struct VideoDeliveryMetrics: Equatable {
     // last second and how far the oldest unacknowledged frame is past that minimum. 200 ms of pure
     // propagation alone reads 0 here, so the bitrate controller does not cut for distance.
     var congestionMs: Double
+    // Lower median of ACK excess over the last second; isolated late ACKs do not drive adaptation.
+    var pressureMs: Double
     var minimumRttMs: Double?
     var ledgerFull: Bool
 }
@@ -341,6 +343,15 @@ struct VideoSendWindow {
         let oldest = ledger.first.map { now - min(now, $0.at) } ?? 0
         return max(recent, oldest - min(oldest, rttNs))
     }
+    func pressureNs(now: UInt64 = TimedPing.now()) -> UInt64 {
+        let samples = excess.filter { now - min(now, $0.at) <= 1_000_000_000 }.map(\.ns).sorted()
+        if samples.isEmpty {
+            // No ACK for a full sample window is sustained blockage, not an isolated late frame.
+            let oldest = ledger.first.map { now - min(now, $0.at) } ?? 0
+            return oldest - min(oldest, rttNs)
+        }
+        return samples[(samples.count - 1) / 2]
+    }
     // Unacknowledged frames and no ACK progress for 10 s: the viewer is not consuming or the counts diverged.
     func stalled(now: UInt64 = TimedPing.now()) -> Bool {
         guard let first = ledger.first else { return false }
@@ -348,7 +359,7 @@ struct VideoSendWindow {
     }
     func metrics(queued: Int, headBytes: Int?, now: UInt64 = TimedPing.now()) -> VideoDeliveryMetrics {
         VideoDeliveryMetrics(outstandingFrames: ledger.count, outstandingBytes: outstandingBytes, queuedFrames: queued,
-                             congestionMs: Double(congestionNs(now: now)) / 1_000_000, minimumRttMs: minimumRttNs.map { Double($0) / 1_000_000 },
+                             congestionMs: Double(congestionNs(now: now)) / 1_000_000, pressureMs: Double(pressureNs(now: now)) / 1_000_000, minimumRttMs: minimumRttNs.map { Double($0) / 1_000_000 },
                              ledgerFull: headBytes.map { !canSend($0) } ?? (ledger.count >= frameBudget || outstandingBytes >= byteBudget))
     }
 }
