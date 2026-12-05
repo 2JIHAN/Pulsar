@@ -335,7 +335,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var presentation = Presentation.window
     var wantsScreens = true
     var remoteScreens = [RemoteScreen]()
-    var enteringFullScreen: NSWindow?
+    var fullScreenTransition: NSWindow?
     var clientScreens = [ClientScreen]()
     var screenMap: ScreenMap?
     var layoutHost = ""
@@ -423,7 +423,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         // Hiding and showing Pulsar (edge return, Dock click) resets full screen to an auto-hiding menu bar.
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.enterNextFullScreen(); self?.hideMenuBarInFullScreen()
+            self?.nextFullScreenTransition(); self?.hideMenuBarInFullScreen()
         }
         // A local monitor sees key events before menus and also the keyUp of Command combinations,
         // which AppKit never delivers to the view, so remote keys are not left held down.
@@ -673,8 +673,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func buildScreenWindows() {
         tearDownScreenWindows()
-        let screens = Array(NSScreen.screens.prefix(maxScreenStreams))
-        for (i, screen) in screens.enumerated() where clientScreens.indices.contains(i) {
+        // Each window covers the frame sent to the host, so a single chosen screen need not be NSScreen.screens[0].
+        for (i, client) in clientScreens.enumerated() {
+            let frame = client.frame
             let viewer = Viewer(); viewer.tracksMouse = false
             viewer.onNeedKeyframe = { [weak self] in self?.sendKeyframeRequest(i) }
             let view = SessionView(viewer: viewer); view.tracksMouse = false
@@ -682,19 +683,22 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             view.fullScreen.title = "창으로 보기"; view.fullScreen.target = self; view.fullScreen.action = #selector(toggleFullScreen)
             view.leave.target = self; view.leave.action = #selector(disconnectViewer)
             view.monitors.target = self; view.monitors.action = #selector(switchMonitor(_:)); view.monitors.tag = i
-            let w = ScreenWindow(contentRect: screen.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            let w = ScreenWindow(contentRect: frame, styleMask: [.borderless], backing: .buffered, defer: false)
             w.isReleasedWhenClosed = false; w.backgroundColor = .black; w.hidesOnDeactivate = false
-            w.acceptsMouseMovedEvents = true; w.collectionBehavior = [.fullScreenPrimary, .ignoresCycle]; w.delegate = self
+            // One screen gets its own full-screen Space, like Parsec. Several screens stay borderless windows
+            // over the current desktop: separate Spaces per screen leave some screens behind on hide and edge return.
+            w.acceptsMouseMovedEvents = true; w.delegate = self
+            w.collectionBehavior = clientScreens.count == 1 ? [.fullScreenPrimary, .ignoresCycle] : [.fullScreenAuxiliary, .ignoresCycle]
             // The remote cursor is set on every pointer event; window cursor rects would reset it to the arrow.
             w.disableCursorRects()
-            w.contentView = view; w.setFrame(screen.frame, display: false)
+            w.contentView = view; w.setFrame(frame, display: false)
             remoteScreens.append(RemoteScreen(id: i, window: w, view: view))
         }
         refreshMonitorMenus()
     }
     func tearDownScreenWindows() {
         for rs in remoteScreens { rs.viewer.clear(); rs.window.orderOut(nil); rs.window.close() }
-        remoteScreens = []; enteringFullScreen = nil
+        remoteScreens = []; fullScreenTransition = nil
         NSApp.presentationOptions = []
     }
     func presentScreens() {
@@ -707,7 +711,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
         for rs in remoteScreens { rs.window.orderFrontRegardless() }
         (remoteScreen(at: NSEvent.mouseLocation) ?? remoteScreens[0]).window.makeKeyAndOrderFront(nil)
-        enterNextFullScreen()
+        if usesFullScreenSpace { nextFullScreenTransition() } else { NSApp.presentationOptions = [.hideDock, .hideMenuBar] }
         sessionView.viewer.format = nil
         requestKeyframes()
         updateSystemInput()
@@ -725,32 +729,41 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func hideScreens() {
         for rs in remoteScreens {
             rs.viewer.format = nil
-            if rs.window.styleMask.contains(.fullScreen) { rs.window.toggleFullScreen(nil) } else { rs.window.orderOut(nil) }
+            if !rs.window.styleMask.contains(.fullScreen) { rs.window.orderOut(nil) }
         }
+        if !usesFullScreenSpace { NSApp.presentationOptions = [] }
+        nextFullScreenTransition()
     }
-    // One window at a time: each enters after the previous one finished, and only while Pulsar is active,
-    // because a toggle sent before activation completes is ignored.
-    func enterNextFullScreen() {
-        guard presentation == .screens, NSApp.isActive, enteringFullScreen == nil,
-              let w = remoteScreens.first(where: { !$0.window.styleMask.contains(.fullScreen) })?.window else { return }
-        enteringFullScreen = w; w.toggleFullScreen(nil)
+    var anyFullScreen: Bool { remoteScreens.contains { $0.window.styleMask.contains(.fullScreen) } }
+    var usesFullScreenSpace: Bool { remoteScreens.count == 1 }
+    // One window at a time, in or out: each screen has its own Space, and a transition sent while another runs,
+    // or before activation completes, is ignored. Showing the screens enters them; any other presentation exits them.
+    func nextFullScreenTransition() {
+        guard fullScreenTransition == nil else { return }
+        let entering = presentation == .screens
+        if entering, !NSApp.isActive || !usesFullScreenSpace { return }
+        guard let w = remoteScreens.first(where: { $0.window.styleMask.contains(.fullScreen) != entering })?.window else { return }
+        fullScreenTransition = w; w.toggleFullScreen(nil)
     }
-    func windowDidFailToEnterFullScreen(_ window: NSWindow) { if window === enteringFullScreen { enteringFullScreen = nil } }
+    func windowDidFailToEnterFullScreen(_ window: NSWindow) { if window === fullScreenTransition { fullScreenTransition = nil } }
+    func windowDidFailToExitFullScreen(_ window: NSWindow) { if window === fullScreenTransition { fullScreenTransition = nil } }
     // NSApp rejects .fullScreen in presentation options unless a window is actually in full screen.
     func hideMenuBarInFullScreen() {
-        guard presentation == .screens, remoteScreens.contains(where: { $0.window.styleMask.contains(.fullScreen) }) else { return }
+        guard presentation == .screens, anyFullScreen else { return }
         NSApp.presentationOptions = [.fullScreen, .hideDock, .hideMenuBar]
     }
     func windowDidEnterFullScreen(_ notification: Notification) {
         guard let w = notification.object as? NSWindow, remoteScreens.contains(where: { $0.window === w }) else { return }
-        if w === enteringFullScreen { enteringFullScreen = nil }
-        // Switched to the window or to this Mac while the animation ran.
-        guard presentation == .screens else { w.toggleFullScreen(nil); return }
-        hideMenuBarInFullScreen(); enterNextFullScreen()
+        if w === fullScreenTransition { fullScreenTransition = nil }
+        hideMenuBarInFullScreen(); nextFullScreenTransition()
     }
     func windowDidExitFullScreen(_ notification: Notification) {
-        guard let w = notification.object as? NSWindow, presentation != .screens, remoteScreens.contains(where: { $0.window === w }) else { return }
-        w.orderOut(nil)
+        guard let w = notification.object as? NSWindow, remoteScreens.contains(where: { $0.window === w }) else { return }
+        if w === fullScreenTransition { fullScreenTransition = nil }
+        if presentation != .screens { w.orderOut(nil) }
+        nextFullScreenTransition()
+        // Back on this Mac: hide only once every screen left its Space, so no screen stays on the remote picture.
+        if presentation == .local, !anyFullScreen, fullScreenTransition == nil { NSApp.hide(nil) }
     }
     func land(on key: EdgePressure.Key, y: CGFloat) -> CGPoint {
         let f = clientScreens[key.screen].frame
@@ -764,13 +777,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         sendInput(InputMessage(kind: .release))
         presentation = .local; localPortal = landing; reentry = PortalReentry()
         NSCursor.arrow.set()
-        // The screens keep their full-screen Spaces; hiding Pulsar below switches back to the desktop,
-        // and coming back through the edge or the Dock returns to the same Spaces without a new animation.
-        for rs in remoteScreens { rs.viewer.format = nil }
+        // Every screen leaves its full-screen Space first; hiding a full-screen app returns only one screen to the desktop.
+        hideScreens()
         updateSystemInput()
         _ = land(on: landing, y: point.y)
         // Hiding hands keyboard focus to the app underneath. The edge surface sets canHide = false.
-        NSApp.hide(nil)
+        // With screens still in full screen, windowDidExitFullScreen hides after the last one is out.
+        if !anyFullScreen { NSApp.hide(nil) }
     }
     func requestKeyframes() {
         for v in presentation == .screens ? remoteScreens.map(\.viewer) : [viewer] { v.requestKeyframe() }
@@ -1251,10 +1264,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.hostTiming = false; self.hostCursor = false; self.hostDockGesture = false; self.remoteCursor.reset()
             let prefs = StreamQualityPreferences.load()
             // A redial keeps the screens the session windows were built for.
-            if !self.inSession { self.clientScreens = ClientScreen.list(NSScreen.screens); self.layoutHost = self.peerName }
+            // The chosen screen goes first: ClientScreen.list makes the first entry the main one.
+            let active = self.window.screen ?? NSScreen.main ?? NSScreen.screens.first
+            let used = prefs.activeScreenOnly ? [active].compactMap { $0 } : NSScreen.screens
+            if !self.inSession { self.clientScreens = ClientScreen.list(used); self.layoutHost = self.peerName }
             let saved = ScreenLayoutMemory.load(host: self.layoutHost, screens: self.clientScreens)
             for i in self.clientScreens.indices { self.clientScreens[i].show = saved[self.clientScreens[i].id] }
-            let vd = VirtualDisplayRequest.forScreen(NSScreen.screens.first, enabled: prefs.singleScreenVirtual)
+            let vd = VirtualDisplayRequest.forScreen(used.first, enabled: prefs.singleScreenVirtual)
             let req = prefs.request(hevcDecode: VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC), virtualDisplay: vd, screens: self.clientScreens,
                                     dockGesture: DockGesture.supported ? osBuild : nil)
             p.send(req.wireMessage())

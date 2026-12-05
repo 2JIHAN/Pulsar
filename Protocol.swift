@@ -827,6 +827,8 @@ struct StreamQualityPreferences: Equatable {
     var remoteSide: EdgeSide = .right
     var adaptiveBitrate: Bool = true
     var priority: StreamPriority = .speed
+    // Off: every screen of this Mac shows the remote. On: only the screen holding the Pulsar window when connecting.
+    var activeScreenOnly: Bool = false
 
     private static let priorityKey = "quality.priority"
     private static let codecKey = "quality.codec"
@@ -838,6 +840,7 @@ struct StreamQualityPreferences: Equatable {
     private static let virtualDisplayKey = "quality.singleScreenVirtual"
     private static let edgeReturnKey = "session.edgeReturn"
     private static let adaptiveKey = "quality.adaptiveBitrate"
+    private static let activeScreenKey = "session.activeScreenOnly"
 
     static func load(_ d: UserDefaults = .standard) -> StreamQualityPreferences {
         var p = StreamQualityPreferences()
@@ -851,6 +854,7 @@ struct StreamQualityPreferences: Equatable {
         if d.object(forKey: edgeReturnKey) != nil { p.edgeReturn = d.bool(forKey: edgeReturnKey) }
         if d.object(forKey: adaptiveKey) != nil { p.adaptiveBitrate = d.bool(forKey: adaptiveKey) }
         if let raw = d.string(forKey: priorityKey), let v = StreamPriority(rawValue: raw) { p.priority = v }
+        p.activeScreenOnly = d.bool(forKey: activeScreenKey)
         return p
     }
     func save(_ d: UserDefaults = .standard) {
@@ -864,6 +868,7 @@ struct StreamQualityPreferences: Equatable {
         d.set(edgeReturn, forKey: Self.edgeReturnKey)
         d.set(adaptiveBitrate, forKey: Self.adaptiveKey)
         d.set(priority.rawValue, forKey: Self.priorityKey)
+        d.set(activeScreenOnly, forKey: Self.activeScreenKey)
     }
     func request(hevcDecode: Bool, virtualDisplay: VirtualDisplayRequest? = nil, screens: [ClientScreen]? = nil, dockGesture: String? = nil) -> QualityRequest {
         QualityRequest(codec: codec, chroma: codec == .h264 ? .yuv420 : chroma, bitrate: bitrate, maxResolution: maxResolution, fps: fps, hevcDecode: hevcDecode, virtualDisplay: virtualDisplay, screens: screens,

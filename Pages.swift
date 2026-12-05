@@ -117,11 +117,13 @@ func group(_ rows: [NSView]) -> NSView {
     for v in views where v is FillView { v.leadingAnchor.constraint(equalTo: box.leadingAnchor, constant: 16).isActive = true; v.trailingAnchor.constraint(equalTo: box.trailingAnchor).isActive = true }
     return box
 }
+// Below window-resize priority (510): otherwise the longest description sets the window's minimum width,
+// and a narrower window or screen makes the split view collapse the sidebar instead of truncating text.
 func settingRow(_ title: String, _ sub: String? = nil, _ accessories: [NSView]) -> NSStackView {
     let col = vstack([label(title)])
-    if let sub { let s = label(sub, 11, .regular, Palette.secondary); s.setContentCompressionResistancePriority(.init(749), for: .horizontal); col.addArrangedSubview(s) }
+    if let sub { let s = label(sub, 11, .regular, Palette.secondary); s.setContentCompressionResistancePriority(.defaultLow, for: .horizontal); col.addArrangedSubview(s) }
     col.setContentHuggingPriority(.init(1), for: .horizontal)
-    col.setContentCompressionResistancePriority(.init(749), for: .horizontal)
+    col.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     let row = hstack([col, spacer()] + accessories, 12)
     row.edgeInsets = NSEdgeInsets(top: 10, left: 16, bottom: 10, right: 16)
     row.heightAnchor.constraint(greaterThanOrEqualToConstant: 48).isActive = true
@@ -567,6 +569,7 @@ final class SettingsPage: NSObject {
     let edgeReturnSwitch = NSSwitch()
     let remoteSideControl = NSSegmentedControl(labels: ["왼쪽", "오른쪽"], trackingMode: .selectOne, target: nil, action: nil)
     let adaptiveSwitch = NSSwitch()
+    let screensPopup = NSPopUpButton()
     let qualityNote = label("최근 연결: 없음", 11, .regular, Palette.secondary)
     private var lastEffective: String?
     private var isConnected = false
@@ -594,8 +597,8 @@ final class SettingsPage: NSObject {
         for (i, p) in Permission.all.enumerated() {
             let b = NSButton(title: "설정 열기", target: self, action: #selector(open(_:))); b.tag = i
             let title = hstack([label(p.title), permIcons[i], permLabels[i]], 6)
-            let use = label(p.use, 11, .regular, Palette.secondary); use.setContentCompressionResistancePriority(.init(749), for: .horizontal)
-            let col = vstack([title, use]); col.setContentHuggingPriority(.init(1), for: .horizontal); col.setContentCompressionResistancePriority(.init(749), for: .horizontal)
+            let use = label(p.use, 11, .regular, Palette.secondary); use.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            let col = vstack([title, use]); col.setContentHuggingPriority(.init(1), for: .horizontal); col.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
             let row = hstack([col, spacer(), b], 12); row.edgeInsets = NSEdgeInsets(top: 10, left: 16, bottom: 10, right: 16)
             permRows.append(row)
         }
@@ -613,10 +616,14 @@ final class SettingsPage: NSObject {
         codecPopup.addItems(withTitles: ["자동", "H.264", "HEVC (H.265)"])
         bitratePopup.addItems(withTitles: ["자동 (8 Mbps)", "5 Mbps", "10 Mbps", "20 Mbps", "35 Mbps", "50 Mbps"])
         resolutionPopup.addItems(withTitles: ["1080p (1920×1080)", "1440p (2560×1440)", "원본 (최대 3840×2400)"])
-        for c in [codecPopup, bitratePopup, adaptiveSwitch, resolutionPopup, virtualDisplaySwitch, edgeReturnSwitch] as [NSControl] { c.target = self; c.action = #selector(qualityChanged) }
+        for c in [codecPopup, bitratePopup, adaptiveSwitch, resolutionPopup, virtualDisplaySwitch, edgeReturnSwitch, screensPopup] as [NSControl] { c.target = self; c.action = #selector(qualityChanged) }
         for c in [chromaControl, fpsControl, priorityControl, remoteSideControl] as [NSSegmentedControl] { c.target = self; c.action = #selector(qualityChanged) }
         syncQualityControls()
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.refreshScreensPopup(activeOnly: StreamQualityPreferences.load().activeScreenOnly)
+        }
         qualityNote.lineBreakMode = .byWordWrapping; qualityNote.maximumNumberOfLines = 0
+        for n in [note, keyNote, qualityNote, updateNote] { n.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
         let qualityRows = [
             settingRow("우선순위", "속도 우선은 H.264, 4:2:0, 60 fps로 지연을 줄입니다. 품질 우선은 HEVC 4:4:4, 원본 해상도, 35 Mbps로 글자와 사진을 선명하게 하며 지연이 조금 늘 수 있습니다. 고른 뒤 아래 항목을 따로 바꿀 수 있습니다.", [priorityControl]),
             settingRow("코덱", "자동은 양쪽 Mac이 하드웨어 HEVC를 지원할 때 HEVC를 사용합니다.", [codecPopup]),
@@ -625,6 +632,7 @@ final class SettingsPage: NSObject {
             settingRow("네트워크에 맞춰 화질 자동 조절", "네트워크가 느려지면 비트레이트를 잠시 낮춰 화면이 밀리지 않게 하고, 나아지면 설정값까지 다시 올립니다.", [adaptiveSwitch]),
             settingRow("최대 해상도", "호스트 기본 해상도를 짝수 크기와 비율을 유지해 축소합니다.", [resolutionPopup]),
             settingRow("프레임", "60 fps는 화면이 부드럽지만 더 많은 대역폭을 사용합니다.", [fpsControl]),
+            settingRow("사용할 화면", "활성화된 화면은 연결할 때 Pulsar 창이 있는 모니터 하나만 씁니다. 나머지 모니터는 이 Mac 화면으로 남습니다.", [screensPopup]),
             settingRow("화면이 하나일 때 가상 화면 사용", "이 Mac의 화면이 하나일 때 상대 Mac에 이 화면 크기의 가상 화면을 만들어 보여 줍니다. 끄면 상대 Mac의 기본 화면을 보여 줍니다.", [virtualDisplaySwitch]),
             settingRow("가장자리로 이 Mac에 돌아오기", "맞닿은 끝을 0.25초 밀면 이 Mac으로 돌아옵니다. 안쪽으로 물러났다가 다시 밀면 원격으로 바로 들어갑니다.", [edgeReturnSwitch]),
             settingRow("원격 화면 위치", "이 Mac을 기준으로 원격 화면이 이어질 방향입니다. 실제 모니터 배치는 바뀌지 않습니다.", [remoteSideControl]),
@@ -669,7 +677,14 @@ final class SettingsPage: NSObject {
         remoteSideControl.selectedSegment = prefs.remoteSide == .left ? 0 : 1
         edgeReturnSwitch.state = prefs.edgeReturn ? .on : .off
         adaptiveSwitch.state = prefs.adaptiveBitrate ? .on : .off
+        refreshScreensPopup(activeOnly: prefs.activeScreenOnly)
         updateChromaState(savedChroma: prefs.chroma)
+    }
+    // The count follows monitors being connected or removed; see the screen-parameter observer.
+    func refreshScreensPopup(activeOnly: Bool) {
+        screensPopup.removeAllItems()
+        screensPopup.addItems(withTitles: ["모든 화면 (\(min(NSScreen.screens.count, maxScreenStreams))개)", "활성화된 화면"])
+        screensPopup.selectItem(at: activeOnly ? 1 : 0)
     }
     private func updateChromaState(savedChroma: ChromaOption) {
         let codec = CodecPreference.allCases[max(0, codecPopup.indexOfSelectedItem)]
@@ -688,6 +703,7 @@ final class SettingsPage: NSObject {
         prefs.remoteSide = remoteSideControl.selectedSegment == 0 ? .left : .right
         prefs.edgeReturn = edgeReturnSwitch.state == .on
         prefs.adaptiveBitrate = adaptiveSwitch.state == .on
+        prefs.activeScreenOnly = screensPopup.indexOfSelectedItem == 1
         if sender === chromaControl {
             prefs.chroma = chromaControl.selectedSegment == 1 ? .yuv444 : .yuv420
         }
