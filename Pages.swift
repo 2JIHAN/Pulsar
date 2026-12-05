@@ -375,6 +375,17 @@ final class BoardRow: NSTableRowView {
 }
 
 final class ComputersPage: NSView, NSTableViewDataSource, NSTableViewDelegate {
+    func refreshScreens() {
+        screensPopup.removeAllItems()
+        screensPopup.addItems(withTitles: ["모든 화면 (\(min(NSScreen.screens.count, maxScreenStreams))개)", "활성화된 화면"])
+        for item in screensPopup.itemArray { item.image = symbol("display") }
+        screensPopup.selectItem(at: StreamQualityPreferences.load().activeScreenOnly ? 1 : 0)
+    }
+    @objc func screensChanged() {
+        var prefs = StreamQualityPreferences.load()
+        prefs.activeScreenOnly = screensPopup.indexOfSelectedItem == 1
+        prefs.save()
+    }
     let table = NSTableView()
     let scroll = NSScrollView()
     let emptyTitle = label("Tailscale 기기를 확인하는 중…", 15, .semibold)
@@ -382,6 +393,7 @@ final class ComputersPage: NSView, NSTableViewDataSource, NSTableViewDelegate {
     let emptyButton = NSButton(title: "연결코드로 접속", target: nil, action: nil)
     let permLine: NSStackView
     let note = label("", 12, .regular, Palette.secondary)
+    let screensPopup = NSPopUpButton()
     var devices = [TailscaleDevice]()
     var probes = [String: Probe]() { didSet { if probes != oldValue { table.reloadData() } } }
     var hosting = false { didSet { if hosting != oldValue { table.reloadData() } } }
@@ -401,7 +413,12 @@ final class ComputersPage: NSView, NSTableViewDataSource, NSTableViewDelegate {
         super.init(frame: .zero)
         permButton.target = self; permButton.action = #selector(settings)
         let codeButton = NSButton(title: "연결코드로 접속", target: self, action: #selector(codePage))
-        let head = hstack([heading("컴퓨터"), spacer(), codeButton], 12)
+        screensPopup.target = self; screensPopup.action = #selector(screensChanged)
+        screensPopup.toolTip = "활성화된 화면은 연결할 때 Pulsar 창이 있는 모니터 하나만 씁니다. 다음 연결부터 적용됩니다."
+        refreshScreens()
+        // The count follows monitors being connected or removed.
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in self?.refreshScreens() }
+        let head = hstack([heading("컴퓨터"), spacer(), screensPopup, codeButton], 12)
         let columns: [(String, String, CGFloat)] = [("device", "기기", 260), ("path", "경로", 150), ("state", "상태", 130), ("action", "", 96)]
         for (id, title, width) in columns {
             let c = NSTableColumn(identifier: .init(id)); c.headerCell = BoardHeaderCell(textCell: title); c.width = width; c.minWidth = id == "action" ? 96 : 60
@@ -569,7 +586,6 @@ final class SettingsPage: NSObject {
     let edgeReturnSwitch = NSSwitch()
     let remoteSideControl = NSSegmentedControl(labels: ["왼쪽", "오른쪽"], trackingMode: .selectOne, target: nil, action: nil)
     let adaptiveSwitch = NSSwitch()
-    let screensPopup = NSPopUpButton()
     let qualityNote = label("최근 연결: 없음", 11, .regular, Palette.secondary)
     private var lastEffective: String?
     private var isConnected = false
@@ -616,12 +632,9 @@ final class SettingsPage: NSObject {
         codecPopup.addItems(withTitles: ["자동", "H.264", "HEVC (H.265)"])
         bitratePopup.addItems(withTitles: ["자동 (8 Mbps)", "5 Mbps", "10 Mbps", "20 Mbps", "35 Mbps", "50 Mbps"])
         resolutionPopup.addItems(withTitles: ["1080p (1920×1080)", "1440p (2560×1440)", "원본 (최대 3840×2400)"])
-        for c in [codecPopup, bitratePopup, adaptiveSwitch, resolutionPopup, virtualDisplaySwitch, edgeReturnSwitch, screensPopup] as [NSControl] { c.target = self; c.action = #selector(qualityChanged) }
+        for c in [codecPopup, bitratePopup, adaptiveSwitch, resolutionPopup, virtualDisplaySwitch, edgeReturnSwitch] as [NSControl] { c.target = self; c.action = #selector(qualityChanged) }
         for c in [chromaControl, fpsControl, priorityControl, remoteSideControl] as [NSSegmentedControl] { c.target = self; c.action = #selector(qualityChanged) }
         syncQualityControls()
-        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.refreshScreensPopup(activeOnly: StreamQualityPreferences.load().activeScreenOnly)
-        }
         qualityNote.lineBreakMode = .byWordWrapping; qualityNote.maximumNumberOfLines = 0
         for n in [note, keyNote, qualityNote, updateNote] { n.setContentCompressionResistancePriority(.defaultLow, for: .horizontal) }
         let qualityRows = [
@@ -632,7 +645,6 @@ final class SettingsPage: NSObject {
             settingRow("네트워크에 맞춰 화질 자동 조절", "네트워크가 느려지면 비트레이트를 잠시 낮춰 화면이 밀리지 않게 하고, 나아지면 설정값까지 다시 올립니다.", [adaptiveSwitch]),
             settingRow("최대 해상도", "호스트 기본 해상도를 짝수 크기와 비율을 유지해 축소합니다.", [resolutionPopup]),
             settingRow("프레임", "60 fps는 화면이 부드럽지만 더 많은 대역폭을 사용합니다.", [fpsControl]),
-            settingRow("사용할 화면", "활성화된 화면은 연결할 때 Pulsar 창이 있는 모니터 하나만 씁니다. 나머지 모니터는 이 Mac 화면으로 남습니다.", [screensPopup]),
             settingRow("화면이 하나일 때 가상 화면 사용", "이 Mac의 화면이 하나일 때 상대 Mac에 이 화면 크기의 가상 화면을 만들어 보여 줍니다. 끄면 상대 Mac의 기본 화면을 보여 줍니다.", [virtualDisplaySwitch]),
             settingRow("가장자리로 이 Mac에 돌아오기", "맞닿은 끝을 0.25초 밀면 이 Mac으로 돌아옵니다. 안쪽으로 물러났다가 다시 밀면 원격으로 바로 들어갑니다.", [edgeReturnSwitch]),
             settingRow("원격 화면 위치", "이 Mac을 기준으로 원격 화면이 이어질 방향입니다. 실제 모니터 배치는 바뀌지 않습니다.", [remoteSideControl]),
@@ -677,14 +689,7 @@ final class SettingsPage: NSObject {
         remoteSideControl.selectedSegment = prefs.remoteSide == .left ? 0 : 1
         edgeReturnSwitch.state = prefs.edgeReturn ? .on : .off
         adaptiveSwitch.state = prefs.adaptiveBitrate ? .on : .off
-        refreshScreensPopup(activeOnly: prefs.activeScreenOnly)
         updateChromaState(savedChroma: prefs.chroma)
-    }
-    // The count follows monitors being connected or removed; see the screen-parameter observer.
-    func refreshScreensPopup(activeOnly: Bool) {
-        screensPopup.removeAllItems()
-        screensPopup.addItems(withTitles: ["모든 화면 (\(min(NSScreen.screens.count, maxScreenStreams))개)", "활성화된 화면"])
-        screensPopup.selectItem(at: activeOnly ? 1 : 0)
     }
     private func updateChromaState(savedChroma: ChromaOption) {
         let codec = CodecPreference.allCases[max(0, codecPopup.indexOfSelectedItem)]
@@ -703,7 +708,6 @@ final class SettingsPage: NSObject {
         prefs.remoteSide = remoteSideControl.selectedSegment == 0 ? .left : .right
         prefs.edgeReturn = edgeReturnSwitch.state == .on
         prefs.adaptiveBitrate = adaptiveSwitch.state == .on
-        prefs.activeScreenOnly = screensPopup.indexOfSelectedItem == 1
         if sender === chromaControl {
             prefs.chroma = chromaControl.selectedSegment == 1 ? .yuv444 : .yuv420
         }

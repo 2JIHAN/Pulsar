@@ -406,6 +406,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         edit.addItem(withTitle: "복사하기", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
         edit.addItem(withTitle: "붙여넣기", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         edit.addItem(withTitle: "전체 선택", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        // ⌘W closes the Pulsar window like other Mac apps; Pulsar keeps running and the Dock icon reopens it.
+        // While a remote screen has the keyboard, the key monitor sends ⌘W to the remote Mac before the menu sees it.
+        let windowMenu = NSMenu(title: "윈도우"), windowItem = NSMenuItem(); windowItem.submenu = windowMenu; mainMenu.addItem(windowItem)
+        windowMenu.addItem(withTitle: "닫기", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         NSApp.mainMenu = mainMenu
         buildWindow()
         viewer.sendInput = { [weak self] m in guard let data = try? JSONEncoder().encode(m) else { return }; self?.outbound?.send(Data([2]) + data) }
