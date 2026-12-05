@@ -298,10 +298,14 @@ struct VideoSendWindow {
     var outstandingFrames: Int { ledger.count }
     var minimumRttNs: UInt64? { [rttMinCurrent, rttMinPrevious].compactMap { $0 }.min() }
     private var rttNs: UInt64 { minimumRttNs ?? Self.seedRttNs }
-    // Frames in flight for every stream over one minimum RTT, plus two frame intervals of slack.
+    // Frames in flight for every stream over one minimum RTT plus 250 ms of ACK jitter. Measured on a
+    // 9 ms path whose ACKs spiked to 130-460 ms: two frame intervals of slack (7 frames for two
+    // 60 fps streams) filled with ~7 KB outstanding and skipped 6-26 frames a second during animations.
+    // The byte budget still bounds real queueing, so this only stops tiny frames from starving.
+    static let jitterSlackSeconds = 0.25
     var frameBudget: Int {
         let f = Double(max(1, fps)), total = f * Double(max(1, streams))
-        let need = Int((total * (Double(rttNs) / 1e9 + 2 / f)).rounded(.up)) + 1
+        let need = Int((total * (Double(rttNs) / 1e9 + Self.jitterSlackSeconds)).rounded(.up)) + 1
         return min(Self.maxFrames, max(Self.minFrames, need))
     }
     var byteBudget: Int {

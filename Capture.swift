@@ -127,6 +127,8 @@ final class VideoEncoder {
         self.onOutput = onOutput
     }
     deinit { VTCompressionSessionInvalidate(session) }
+    // Blocks until every submitted frame has been output, so a temporary property applies to them alone.
+    func completeFrames() { VTCompressionSessionCompleteFrames(session, untilPresentationTimeStamp: .invalid) }
     // Live change; both properties are accepted mid-session (measured, output follows within a second).
     func setBitrate(_ bps: Int) {
         VTSessionSetProperty(session, key: kVTCompressionPropertyKey_AverageBitRate, value: bps as CFNumber)
@@ -216,6 +218,14 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var skippedSinceFrame = 0, skippedThisSecond = 0
     private var sendMsSum = 0.0, sendCount = 0
     private var feedbackWarmupTicks = 2
+    // Owned by queue. ScreenCaptureKit sends nothing while the screen is still, so the last frame of an
+    // animation stays as encoded mid-motion, or is never sent when it was skipped above. After `refineDelay`
+    // without a new frame, the newest frame is encoded once more at `refineBoost` times the bitrate.
+    // Measured at 2560x1440 HEVC 4 Mbps: a scene change came out at 27-28 dB; one 3x refinement frame
+    // raised it to 31 dB (4:2:0) and 37 dB (4:4:4), while unboosted repeats stayed near 31 dB.
+    static let refineDelay = 0.2, refineBoost = 3
+    private var lastPixel: CVImageBuffer?
+    private var frameGeneration = 0
     func requestKeyframe() { queue.async { self.needsKeyframe = true } }
     // Live bitrate change: the running encoder and capture stay; the controller restarts from the new ceiling.
     func updateBitrate(ceilingBps: Int, floorBps: Int, adaptive: Bool) {
@@ -242,7 +252,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
     }
     // `targetDisplayID` nil captures the main display. A virtual target may need a moment to report its mode.
-    @MainActor func start(request: QualityRequest? = nil, targetDisplayID: CGDirectDisplayID? = nil, isVirtual: Bool = false, fallbackPixelSize: (Int, Int)? = nil, bitrateCeilingBps: Int? = nil, bitrateFloorBps: Int = 500_000) async throws -> EffectiveQuality {
+    @MainActor func start(request: QualityRequest? = nil, targetDisplayID: CGDirectDisplayID? = nil, isVirtual: Bool = false, fallbackPixelSize: (Int, Int)? = nil, bitrateCeilingBps: Int? = nil, bitrateFloorBps: Int = 500_000, clientScale: Int? = nil) async throws -> EffectiveQuality {
         guard !stopped else { throw WireError.invalid }
         let display: SCDisplay
         if let targetDisplayID {
@@ -274,7 +284,12 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         let modeW = mode?.pixelWidth ?? 0, modeH = mode?.pixelHeight ?? 0
         let width = Double(modeW > 0 ? modeW : (fallbackPixelSize?.0 ?? display.width))
         let height = Double(modeH > 0 ? modeH : (fallbackPixelSize?.1 ?? display.height))
-        let targetQuality = request.map { EffectiveQuality.resolve($0, hostHEVCEncode: VideoEncoder.supportsHardwareHEVC, virtualDisplay: isVirtual) } ?? .legacyDefaults
+        var targetQuality = request.map { EffectiveQuality.resolve($0, hostHEVCEncode: VideoEncoder.supportsHardwareHEVC, virtualDisplay: isVirtual) } ?? .legacyDefaults
+        // A 1x viewer screen shows chroma at full size: at 2560x1440 HEVC, 4:2:0 kept colored text near
+        // 31 dB even at 16 Mbps, while 4:4:4 reached 37 dB at 4 Mbps with one refinement frame. 2x screens
+        // hide the half-resolution chroma, so they keep the requested format. Viewers that can decode HEVC
+        // already accept 4:4:4 (the quality preset), and startWith falls back to 4:2:0 if encoding fails.
+        if clientScale == 1, targetQuality.codec == .hevc, targetQuality.chroma == .yuv420 { targetQuality.chroma = .yuv444 }
         let bounds = request == nil ? (1920.0, 1200.0) : targetQuality.maxResolution.maxBounds
         let scaled = MaxResolutionOption.scaledSize(displayWidth: width, displayHeight: height, bounds: bounds)
         outputSize = scaled
@@ -287,7 +302,8 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             config.height = scaled.height
             config.pixelFormat = actual.chroma == .yuv444 ? kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             config.minimumFrameInterval = CMTime(value: 1, timescale: CMTimeScale(actual.fps.rawValue))
-            config.queueDepth = 3; config.showsCursor = capturesCursor(request); config.capturesAudio = false
+            // One surface stays held as `lastPixel` for refinement, on top of the two in flight.
+            config.queueDepth = 5; config.showsCursor = capturesCursor(request); config.capturesAudio = false
             let adaptive = request?.adaptive == true
             queue.sync {
                 self.encoder = encoder; self.needsKeyframe = true; self.inFlight = 0
@@ -336,14 +352,34 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         guard type == .screen, let encoder, let pixel = CMSampleBufferGetImageBuffer(sampleBuffer),
               let info = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
               let status = info.first?[.status] as? Int, status == SCFrameStatus.complete.rawValue else { return }
+        lastPixel = pixel; frameGeneration += 1
+        let generation = frameGeneration
+        queue.asyncAfter(deadline: .now() + Self.refineDelay) { [weak self] in self?.refine(generation) }
         guard inFlight < 2 else { skippedSinceFrame += 1; skippedThisSecond += 1; return }
         // displayTime is mach host time of the screen update; arrival time stands in if it is missing.
         let captured = (info.first?[.displayTime] as? UInt64).flatMap { $0 > 0 && $0 <= mach_absolute_time() ? $0 : nil } ?? mach_absolute_time()
+        submit(pixel, encoder: encoder, time: CMSampleBufferGetPresentationTimeStamp(sampleBuffer), captured: captured)
+    }
+    private func submit(_ pixel: CVImageBuffer, encoder: VideoEncoder, time: CMTime, captured: UInt64) {
         let t = timing ? FrameTiming(encodeMs: 0, skipped: skippedSinceFrame, bitrateBps: bitrate?.target ?? ceilingBps) : nil
         inFlight += 1
-        if encoder.encode(pixel, time: CMSampleBufferGetPresentationTimeStamp(sampleBuffer), keyframe: needsKeyframe, timing: t, capturedAt: captured) {
+        if encoder.encode(pixel, time: time, keyframe: needsKeyframe, timing: t, capturedAt: captured) {
             needsKeyframe = false; skippedSinceFrame = 0
         } else { needsKeyframe = true; inFlight -= 1 }
+    }
+    // Queue. Runs once per still period; waits for the in-flight frames so it is never skipped itself.
+    private func refine(_ generation: Int) {
+        guard generation == frameGeneration, active, let encoder, let pixel = lastPixel else { return }
+        guard inFlight == 0 else {
+            queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.refine(generation) }
+            return
+        }
+        lastPixel = nil
+        let target = bitrate?.target ?? ceilingBps
+        encoder.setBitrate(target * Self.refineBoost)
+        submit(pixel, encoder: encoder, time: CMClockGetTime(CMClockGetHostTimeClock()), captured: mach_absolute_time())
+        encoder.completeFrames()
+        encoder.setBitrate(target)
     }
     private func deliver(_ out: EncodedFrame) {
         guard case .message(let message) = out else {

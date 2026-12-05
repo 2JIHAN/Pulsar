@@ -1423,14 +1423,30 @@ func videoFlowTests() {
         }
     }
 
-    // Frame bound with tiny frames: seed RTT 200 ms, 60 fps -> ceil(60 * 0.2333) + 1 = 15; 4 streams -> 57; clamps 4...64.
+    // Frame bound with tiny frames: seed RTT 200 ms + 250 ms jitter, 60 fps -> ceil(60 * 0.45) + 1 = 28; 4 streams clamp to 64.
     var tiny = VideoSendWindow(fps: 60, streams: 1, bitrateBps: 50_000_000, now: 0)
     while tiny.canSend(100) { tiny.register(100, now: 0) }
-    precondition(tiny.outstandingFrames == 15 && tiny.frameBudget == 15)
-    precondition(VideoSendWindow(fps: 60, streams: 4, bitrateBps: 1, now: 0).frameBudget == 57)
+    precondition(tiny.outstandingFrames == 28 && tiny.frameBudget == 28)
+    precondition(VideoSendWindow(fps: 60, streams: 4, bitrateBps: 1, now: 0).frameBudget == 64)
     precondition(VideoSendWindow(fps: 60, streams: 8, bitrateBps: 1, now: 0).frameBudget == 64)
     var fast = VideoSendWindow(fps: 30, streams: 1, bitrateBps: 1, now: 0)
-    fast.register(10, now: 0); precondition(fast.acknowledge(1, now: 1 * ms) && fast.frameBudget == 4 && fast.byteBudget == 128 * 1024)
+    fast.register(10, now: 0); precondition(fast.acknowledge(1, now: 1 * ms) && fast.frameBudget == 9 && fast.byteBudget == 128 * 1024)
+
+    // The measured failure: two 60 fps streams of ~1 KB animation frames on a 9 ms path whose ACKs are
+    // held for 200 ms every 500 ms. The old 2-frame-interval slack (7 frames) skipped here; none may now.
+    var spiky = VideoSendWindow(fps: 60, streams: 2, bitrateBps: 8_000_000, burstMultiplier: 1.5, now: 0)
+    var spikyAcks = [UInt64](), spikySkipped = 0
+    for frame in 0..<1200 {
+        let now = UInt64(frame) * 8_333_333
+        let due = spikyAcks.prefix { $0 <= now }.count
+        if due > Int(spiky.acked) { precondition(spiky.acknowledge(UInt64(due), now: now)) }
+        if spiky.canSend(1_000) {
+            spiky.register(1_000, now: now)
+            let base = now + 9 * ms, phase = base % (500 * ms)
+            spikyAcks.append(phase < 200 * ms ? base - phase + 200 * ms : base)
+        } else { spikySkipped += 1 }
+    }
+    precondition(spikySkipped == 0, "tiny frames starved by ACK jitter: \(spikySkipped) skipped, budget \(spiky.frameBudget)")
 
     // Verify the base byte bound separately from the encoder-authorized burst allowance.
     var bytes = VideoSendWindow(fps: 60, streams: 1, bitrateBps: 8_000_000, burstMultiplier: 1, now: 0)

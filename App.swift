@@ -1102,14 +1102,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let actual: EffectiveQuality
                 if let vd = s.virtualDisplay {
                     do {
-                        actual = try await capture.start(request: request, targetDisplayID: vd.displayID, isVirtual: true, fallbackPixelSize: (vd.pixelWidth, vd.pixelHeight), bitrateCeilingBps: ceiling, bitrateFloorBps: floor)
+                        actual = try await capture.start(request: request, targetDisplayID: vd.displayID, isVirtual: true, fallbackPixelSize: (vd.pixelWidth, vd.pixelHeight), bitrateCeilingBps: ceiling, bitrateFloorBps: floor, clientScale: size?.2)
                     } catch where alive() {
                         s.virtualDisplay?.destroy(); s.virtualDisplay = nil
                         vdFallback = true
-                        actual = try await capture.start(request: request, targetDisplayID: nil, bitrateCeilingBps: ceiling, bitrateFloorBps: floor)
+                        actual = try await capture.start(request: request, targetDisplayID: nil, bitrateCeilingBps: ceiling, bitrateFloorBps: floor, clientScale: size?.2)
                     }
                 } else {
-                    actual = try await capture.start(request: request, targetDisplayID: target, bitrateCeilingBps: ceiling, bitrateFloorBps: floor)
+                    actual = try await capture.start(request: request, targetDisplayID: target, bitrateCeilingBps: ceiling, bitrateFloorBps: floor, clientScale: size?.2)
                 }
                 guard alive() else { self.discard(capture, of: s); return }
                 // A bitrate change that arrived while this capture was starting.
