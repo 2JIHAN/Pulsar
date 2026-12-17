@@ -12,7 +12,7 @@ func keyframeInterval(fps: Int, onDemand: Bool) -> (frames: Int, seconds: Int) {
 }
 enum EncodedFrame { case message(Data), dropped, failed }
 // Called once per second per stream. ACK peers use a share of the connection's bitrate ceiling.
-// Congestion: frames skipped because two were already in flight, encoder-output -> send-done time
+// Congestion: captures arriving with both slots full, encoder-output -> send-done time
 // over three frame intervals, or RTT above the 30 s minimum by max(20 ms, that minimum).
 // Congestion cuts 30% (then holds 2 s so the queue can drain); 5 calm seconds start +5% of the ceiling per second.
 struct BitrateController {
@@ -192,6 +192,31 @@ final class VirtualDisplay {
     deinit { handle = nil }
 }
 
+// The corresponding surface is already held by lastPixel. Only replacement loses a frame.
+struct CaptureSlots {
+    private(set) var inFlight = 0
+    private var pending: (time: CMTime, captured: UInt64)?
+    var hasPending: Bool { pending != nil }
+
+    mutating func offer(time: CMTime, captured: UInt64) -> Bool {
+        guard inFlight < 2 else {
+            pending = (time, captured)
+            return false
+        }
+        inFlight += 1
+        return true
+    }
+
+    mutating func release() -> (time: CMTime, captured: UInt64)? {
+        if let pending {
+            self.pending = nil
+            return pending // Transfer the slot directly to the latest capture.
+        }
+        if inFlight > 0 { inFlight -= 1 }
+        return nil
+    }
+}
+
 final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     var stream: SCStream?
     // Complete once the encoded output is released by the network or canceled before sending.
@@ -206,20 +231,20 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stopped = false
     private let queue = DispatchQueue(label: "Pulsar.capture")
     private var encoder: VideoEncoder?
-    // Owned by queue. Captured frames are skipped before encoding while two are in flight,
-    // because dropping an encoded frame would break the decoder's reference chain.
-    private var inFlight = 0
+    // Owned by queue. Coalesce before encoding while two are in flight; dropping an
+    // encoded frame would break the decoder's reference chain.
+    private var slots = CaptureSlots()
     private var needsKeyframe = true
     // Owned by queue. `timing`: the viewer announced 0.10 timing support. `bitrate` is nil when the
     // viewer turned automatic adjustment off or is older than 0.10.
     private var timing = false
     private var bitrate: BitrateController?
     private var ceilingBps = 0, fps = 30
-    private var skippedSinceFrame = 0, skippedThisSecond = 0
+    private var skippedSinceFrame = 0, skippedThisSecond = 0, fullSlotsThisSecond = 0
     private var sendMsSum = 0.0, sendCount = 0
     private var feedbackWarmupTicks = 2
     // Owned by queue. ScreenCaptureKit sends nothing while the screen is still, so the last frame of an
-    // animation stays as encoded mid-motion, or is never sent when it was skipped above. After `refineDelay`
+    // animation stays as encoded mid-motion. After `refineDelay`
     // without a new frame, the newest frame is encoded once more at `refineBoost` times the bitrate.
     // Measured at 2560x1440 HEVC 4 Mbps: a scene change came out at 27-28 dB; one 3x refinement frame
     // raised it to 31 dB (4:2:0) and 37 dB (4:4:4), while unboosted repeats stayed near 31 dB.
@@ -238,15 +263,15 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     // Called on main once per second; deliveryMs is ACK delay above the path minimum, not propagation RTT.
     func tick(rttMs: Double?, deliveryMs: Double? = nil, peakDeliveryMs: Double? = nil) {
         queue.async {
-            let skipped = self.skippedThisSecond, send = self.sendCount > 0 ? self.sendMsSum / Double(self.sendCount) : nil
+            let pressure = self.fullSlotsThisSecond, send = self.sendCount > 0 ? self.sendMsSum / Double(self.sendCount) : nil
             StreamPerformanceLog.shared.record(["side": "host", "stream": self.streamIndex.map(Int.init) ?? 0, "fps": self.fps,
-                "skipped": skipped, "sentFrames": self.sendCount, "encodeToSendMs": send ?? NSNull(), "deliveryCongestionMs": peakDeliveryMs ?? deliveryMs ?? NSNull(), "deliveryPressureMs": deliveryMs ?? NSNull(),
-                "targetBps": self.bitrate?.target ?? self.ceilingBps, "inFlight": self.inFlight])
-            self.skippedThisSecond = 0; self.sendMsSum = 0; self.sendCount = 0
+                "skipped": self.skippedThisSecond, "sentFrames": self.sendCount, "encodeToSendMs": send ?? NSNull(), "deliveryCongestionMs": peakDeliveryMs ?? deliveryMs ?? NSNull(), "deliveryPressureMs": deliveryMs ?? NSNull(),
+                "targetBps": self.bitrate?.target ?? self.ceilingBps, "inFlight": self.slots.inFlight])
+            self.fullSlotsThisSecond = 0; self.skippedThisSecond = 0; self.sendMsSum = 0; self.sendCount = 0
             // Initial encoder/keyframe admission can skip frames on an otherwise idle link.
             let warmingUp = deliveryMs != nil && self.feedbackWarmupTicks > 0
             if self.feedbackWarmupTicks > 0 { self.feedbackWarmupTicks -= 1 }
-            if self.bitrate?.update(skipped: warmingUp ? 0 : skipped, sendMs: send, rttMs: deliveryMs == nil ? rttMs : nil, frameMs: 1000 / Double(self.fps), deliveryMs: warmingUp ? 0 : deliveryMs) == true, let b = self.bitrate {
+            if self.bitrate?.update(skipped: warmingUp ? 0 : pressure, sendMs: send, rttMs: deliveryMs == nil ? rttMs : nil, frameMs: 1000 / Double(self.fps), deliveryMs: warmingUp ? 0 : deliveryMs) == true, let b = self.bitrate {
                 self.encoder?.setBitrate(b.target)
             }
         }
@@ -306,7 +331,9 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             config.queueDepth = 5; config.showsCursor = capturesCursor(request); config.capturesAudio = false
             let adaptive = request?.adaptive == true
             queue.sync {
-                self.encoder = encoder; self.needsKeyframe = true; self.inFlight = 0
+                self.encoder = encoder; self.needsKeyframe = true; self.slots = CaptureSlots()
+                self.fullSlotsThisSecond = 0
+                self.lastPixel = nil; self.frameGeneration += 1
                 self.timing = actual.timing; self.fps = actual.fps.rawValue; self.ceilingBps = bitrateCeilingBps ?? actual.bitrateMbps * 1_000_000
                 self.bitrate = adaptive ? BitrateController(ceilingBps: self.ceilingBps, floorBps: bitrateFloorBps) : nil
                 self.feedbackWarmupTicks = 2
@@ -355,43 +382,64 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         lastPixel = pixel; frameGeneration += 1
         let generation = frameGeneration
         queue.asyncAfter(deadline: .now() + Self.refineDelay) { [weak self] in self?.refine(generation) }
-        guard inFlight < 2 else { skippedSinceFrame += 1; skippedThisSecond += 1; return }
+        let time = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         // displayTime is mach host time of the screen update; arrival time stands in if it is missing.
         let captured = (info.first?[.displayTime] as? UInt64).flatMap { $0 > 0 && $0 <= mach_absolute_time() ? $0 : nil } ?? mach_absolute_time()
-        submit(pixel, encoder: encoder, time: CMSampleBufferGetPresentationTimeStamp(sampleBuffer), captured: captured)
+        let displaced = slots.hasPending
+        guard slots.offer(time: time, captured: captured) else {
+            fullSlotsThisSecond += 1 // Even a subsequently recovered frame encountered pressure.
+            if displaced {
+                skippedSinceFrame += 1; skippedThisSecond += 1
+            }
+            return
+        }
+        submit(pixel, encoder: encoder, time: time, captured: captured)
+    }
+    private func releaseSlot() {
+        guard let next = slots.release() else { return }
+        guard active, let pixel = lastPixel, let encoder else {
+            _ = slots.release() // Return the reservation we cannot use.
+            return
+        }
+        submit(pixel, encoder: encoder, time: next.time, captured: next.captured)
     }
     private func submit(_ pixel: CVImageBuffer, encoder: VideoEncoder, time: CMTime, captured: UInt64) {
         let t = timing ? FrameTiming(encodeMs: 0, skipped: skippedSinceFrame, bitrateBps: bitrate?.target ?? ceilingBps) : nil
-        inFlight += 1
         if encoder.encode(pixel, time: time, keyframe: needsKeyframe, timing: t, capturedAt: captured) {
             needsKeyframe = false; skippedSinceFrame = 0
-        } else { needsKeyframe = true; inFlight -= 1 }
+        } else { needsKeyframe = true; releaseSlot() }
     }
     // Queue. Runs once per still period; waits for the in-flight frames so it is never skipped itself.
     private func refine(_ generation: Int) {
         guard generation == frameGeneration, active, let encoder, let pixel = lastPixel else { return }
-        guard inFlight == 0 else {
+        guard slots.inFlight == 0 else {
             queue.asyncAfter(deadline: .now() + 0.05) { [weak self] in self?.refine(generation) }
             return
         }
+        let time = CMClockGetTime(CMClockGetHostTimeClock()), captured = mach_absolute_time()
+        guard slots.offer(time: time, captured: captured) else { return }
         lastPixel = nil
         let target = bitrate?.target ?? ceilingBps
         encoder.setBitrate(target * Self.refineBoost)
-        submit(pixel, encoder: encoder, time: CMClockGetTime(CMClockGetHostTimeClock()), captured: mach_absolute_time())
+        submit(pixel, encoder: encoder, time: time, captured: captured)
         encoder.completeFrames()
         encoder.setBitrate(target)
     }
     private func deliver(_ out: EncodedFrame) {
         guard case .message(let message) = out else {
-            queue.async { if case .failed = out { self.needsKeyframe = true }; self.inFlight -= 1 }
+            queue.async { if case .failed = out { self.needsKeyframe = true }; self.releaseSlot() }
             return
         }
         let encoded = mach_absolute_time()
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.active, let onFrame = self.onFrame else { return }
+            guard let self else { return }
+            guard self.active, let onFrame = self.onFrame else {
+                self.queue.async { self.needsKeyframe = true; self.releaseSlot() }
+                return
+            }
             onFrame(message) {
                 let ms = hostTimeMs(since: encoded)
-                self.queue.async { self.inFlight -= 1; self.sendMsSum += ms; self.sendCount += 1 }
+                self.queue.async { self.sendMsSum += ms; self.sendCount += 1; self.releaseSlot() }
             }
         }
     }
