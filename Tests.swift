@@ -1373,6 +1373,23 @@ func scrollAndStandardCursorTests() {
 
 // Pure FrameAck / negotiation / VideoSendWindow / VideoReceiveLedger tests. No sockets, injected clock.
 func videoFlowTests() {
+    // At 30 fps a short stall can span several scroll updates. No further capture is
+    // guaranteed after the gesture ends: the first completion must resume the newest one.
+    var slots = CaptureSlots()
+    for i in 0..<5 {
+        let accepted = slots.offer(time: CMTime(value: Int64(i), timescale: 30), captured: UInt64(100 + i))
+        precondition(accepted == (i < 2))
+    }
+    precondition(slots.inFlight == 2 && slots.hasPending)
+    let resumed = slots.release()
+    precondition(resumed?.time == CMTime(value: 4, timescale: 30) && resumed?.captured == 104)
+    precondition(slots.inFlight == 2 && !slots.hasPending)
+    precondition(slots.release() == nil && slots.inFlight == 1)
+    precondition(slots.release() == nil && slots.inFlight == 0)
+    precondition(slots.offer(time: CMTime(value: 5, timescale: 30), captured: 105))
+    precondition(slots.release() == nil && slots.inFlight == 0)
+    print("PASS scroll backpressure: first free slot resumes newest capture exactly once")
+
     // FrameAck wire: exactly [14][UInt64 BE]; anything else rejected.
     let w = FrameAck.wire(0x0102_0304_0506_0708)
     precondition(w == Data([14, 1, 2, 3, 4, 5, 6, 7, 8]) && FrameAck.decode(w) == 0x0102_0304_0506_0708)
