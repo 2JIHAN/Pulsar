@@ -404,6 +404,26 @@ final class Peer {
     // frame's receive time includes its transfer, not just the last chunk.
     private(set) var packetStart: UInt64 = 0
     var pendingControl = 0
+    private(set) var clipboard: ClipboardSync?
+    private var checkedClipboardOwner = false
+    func acceptClipboardOffer(board: NSPasteboard = .general, authorize: (@escaping (Bool) -> Void) -> Void) {
+        guard greet, ready, !closed, !checkedClipboardOwner else { return }
+        checkedClipboardOwner = true
+        authorize { [weak self] allowed in
+            guard let self, allowed, self.ready, !self.closed else { return }
+            self.send(ClipboardSync.start)
+            self.startClipboard(board)
+        }
+    }
+    func hostClipboardPacket(_ data: Data, board: NSPasteboard = .general) {
+        guard greet, kind == .owner, ready, !closed else { return }
+        if data == ClipboardSync.start { startClipboard(board) }
+        else { clipboard?.receive(data) }
+    }
+    private func startClipboard(_ board: NSPasteboard) {
+        guard clipboard == nil else { return }
+        clipboard = ClipboardSync(board: board) { [weak self] data in self?.send(data) }
+    }
     // Plain TCP is "ready" as soon as a SYN completes, which a port probe also does, so both
     // ends exchange a hello first and only then count as ready.
     static let hello = Data("PULSAR1".utf8)
@@ -634,6 +654,7 @@ final class Peer {
     }
     func close() {
         guard !closed else { return }; closed = true; ready = false
+        clipboard = nil
         connection.cancel()
         let pending = queued; queued = []
         for f in pending { f.sent() }
@@ -1234,12 +1255,13 @@ struct EffectiveQuality: Codable, Equatable {
     var ack: Bool = false
     // 0.19: the audio codec the host sends (unknown names mean no audio here), whether later QualityRequests
     // apply live, and the request revision this answers.
+    var clipboard: Bool? = nil
     var audio: String? = nil
     var live: Bool = false
     var revision: UInt32? = nil
 
     enum CodingKeys: String, CodingKey {
-        case codec, chroma, bitrateMbps, maxResolution, fps, virtualDisplay, timing, cursor, dockGesture, priority, ack, audio, live, revision
+        case codec, chroma, bitrateMbps, maxResolution, fps, virtualDisplay, timing, cursor, dockGesture, priority, ack, clipboard, audio, live, revision
     }
 
     init(codec: ResolvedCodec, chroma: ChromaOption, bitrateMbps: Int, maxResolution: MaxResolutionOption, fps: FPSOption, virtualDisplay: Bool = false, timing: Bool = false, cursor: Bool = false, dockGesture: Bool = false, ack: Bool = false) {
@@ -1268,6 +1290,7 @@ struct EffectiveQuality: Codable, Equatable {
         dockGesture = try c.decodeIfPresent(Bool.self, forKey: .dockGesture) ?? false
         priority = try c.decodeIfPresent(StreamPriority.self, forKey: .priority)
         ack = try c.decodeIfPresent(Bool.self, forKey: .ack) ?? false
+        clipboard = try c.decodeIfPresent(Bool.self, forKey: .clipboard)
         audio = try c.decodeIfPresent(String.self, forKey: .audio)
         live = try c.decodeIfPresent(Bool.self, forKey: .live) ?? false
         revision = try c.decodeIfPresent(UInt32.self, forKey: .revision)

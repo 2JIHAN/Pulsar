@@ -412,7 +412,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         windowMenu.addItem(withTitle: "닫기", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         NSApp.mainMenu = mainMenu
         buildWindow()
-        viewer.sendInput = { [weak self] m in guard let data = try? JSONEncoder().encode(m) else { return }; self?.outbound?.send(Data([2]) + data) }
+        viewer.sendInput = { [weak self] m in self?.sendInput(m) }
         viewer.emergency = { [weak self] in self?.stopAll() }
         dockTap.onGesture = { [weak self] d in self?.outbound?.send(d.wireMessage()) }
         viewer.onNeedKeyframe = { [weak self] in self?.sendKeyframeRequest(0) }
@@ -594,6 +594,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func isSessionWindow(_ w: NSWindow?) -> Bool { w != nil && (w === window || remoteScreens.contains { $0.window === w }) }
     func sendInput(_ m: InputMessage) {
         if m.kind == .release { heldEdgeKeys.removeAll() }
+        if m.kind == .keyDown, m.code == 9, (m.flags & CGEventFlags.maskCommand.rawValue) != 0 {
+            outbound?.clipboard?.flushBeforePaste()
+        }
         if let data = try? JSONEncoder().encode(m) { outbound?.send(Data([2]) + data) }
     }
     func refreshHostState() {
@@ -1068,6 +1071,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // Adds this connection's audio, live and revision answers to what a capture reported.
     func decorated(_ q: EffectiveQuality) -> EffectiveQuality {
         var q = q
+        // Old viewers ignore the extra field and never send the start packet.
+        q.clipboard = host.active?.kind == .owner ? true : nil
         q.audio = hostAudio?.rawValue; q.live = streamRequest?.live == true; q.revision = streamRequest?.revision
         if let r = streamRequest { q.bitrateMbps = r.bitrate.mbps; q.priority = r.priority }
         return q
@@ -1203,6 +1208,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if ping.pong { hostRtt = TimedPing.msSince(ping.time) ?? hostRtt } else { p.send(TimedPing.pong(ping.time)) }
             return
         }
+        if data.first == ClipboardPayload.messageType {
+            if lastEffective?.clipboard == true { p.hostClipboardPacket(data) }
+            return
+        }
         if data.first == QualityRequest.messageType {
             guard let req = QualityRequest.decodeWire(data) else { p.close(); return }
             if awaitedPeer === p, streams.isEmpty {
@@ -1295,12 +1304,19 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if ping.pong { self.stats.rttMs = TimedPing.msSince(ping.time) ?? self.stats.rttMs } else { p?.send(TimedPing.pong(ping.time)) }
                 return
             }
+            if data.first == ClipboardPayload.messageType {
+                p?.clipboard?.receive(data)
+                return
+            }
             if data.first == EffectiveQuality.messageType {
                 guard let eff = EffectiveQuality.decodeWire(data) else { p?.close(); return }
                 p?.enableVideoAcknowledgements(eff.ack)
                 // A late answer to an older request must not undo a newer one.
                 if let r = eff.revision { guard r >= self.answeredRevision else { return }; self.answeredRevision = r }
                 self.hostLive = eff.live
+                if eff.clipboard == true {
+                    p?.acceptClipboardOffer { done in self.authorize(t.host, done) }
+                }
                 let codec = eff.audio.flatMap(AudioCodec.init(rawValue:)).flatMap { AudioCodec.supported.contains($0) ? $0 : nil }
                 if codec == nil { self.audioPlayer?.stop(); self.audioPlayer = nil }
                 if let r = eff.revision, r > 0, let sent = self.sentRequest, r == sent.revision {
