@@ -338,7 +338,12 @@ final class AudioPlayer {
             self?.queue.async { self?.playout.consumed(frames, generation: g); self?.playedFrames += frames }
         }
         buffers += 1
-        if step.start { node.play() }
+        // A start failure leaves this engine unable to play; retire it and rebuild through the throttle.
+        if step.start, let failure = PulsarStartPlayerNode(node) {
+            StreamPerformanceLog.shared.record(["side": "audio", "event": "playerStartFailed", "error": failure])
+            tearDownEngine()
+            requestBuild()
+        }
     }
     // Queue. Builds now, or once after the 500 ms gap; requests while one is pending coalesce into it.
     private func requestBuild() {
