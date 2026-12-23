@@ -21,6 +21,7 @@ enum Palette {
     static let group = dynamic(0xF6F6F4, 0x2A2A28)
     static let rule = dynamic(0xE3E3E0, 0x3A3A38)
     static let green = dynamic(0x1E8E3E, 0x32D74B)
+    static let warning = dynamic(0x997000, 0xFFD60A)
     static let navy = hex(0x2D327D)
     static let red = hex(0xEB0000)
     static let board = hex(0x1E1E1E, 0.92)
@@ -119,9 +120,10 @@ func group(_ rows: [NSView]) -> NSView {
 }
 // Below window-resize priority (510): otherwise the longest description sets the window's minimum width,
 // and a narrower window or screen makes the split view collapse the sidebar instead of truncating text.
-func settingRow(_ title: String, _ sub: String? = nil, _ accessories: [NSView]) -> NSStackView {
+func settingRow(_ title: String, _ sub: String? = nil, _ accessories: [NSView], note: NSTextField? = nil) -> NSStackView {
     let col = vstack([label(title)])
     if let sub { let s = label(sub, 11, .regular, Palette.secondary); s.setContentCompressionResistancePriority(.defaultLow, for: .horizontal); col.addArrangedSubview(s) }
+    if let note { col.addArrangedSubview(note) }
     col.setContentHuggingPriority(.init(1), for: .horizontal)
     col.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     let row = hstack([col, spacer()] + accessories, 12)
@@ -310,6 +312,11 @@ enum ShortcutAction: String, CaseIterable {
     }
     static let systemKey = "sendSystemShortcuts"
     static func sendsSystem(_ d: UserDefaults = .standard) -> Bool { d.object(forKey: systemKey) as? Bool ?? true }
+    static let gesturesKey = "sendTrackpadGestures"
+    static func sendsGestures(_ d: UserDefaults = .standard) -> Bool { d.bool(forKey: gesturesKey) }
+    static func gestureWarning(_ d: UserDefaults = .standard) -> String {
+        "이 Mac으로 돌아오려면 \(fullScreen.load(d).caps.joined())를 눌러 전체 화면을 종료하세요."
+    }
 }
 
 // MARK: Sidebar
@@ -535,6 +542,7 @@ final class ShortcutRecorder: NSObject {
     var monitor: Any?
     var onStart: ((ShortcutRecorder) -> Void)?
     var onReject: ((String) -> Void)?
+    var onSave: (() -> Void)?
     init(_ action: ShortcutAction) {
         self.action = action; super.init()
         button.target = self; button.action = #selector(toggle)
@@ -552,7 +560,7 @@ final class ShortcutRecorder: NSObject {
             if e.keyCode == 53 && e.modifierFlags.intersection(Shortcut.mask).isEmpty { self.stop(); return nil }
             guard let s = Shortcut.from(e) else { NSSound.beep(); self.onReject?("⌃, ⌥, ⌘ 중 하나를 함께 눌러 주세요."); return nil }
             if let other = self.action.conflict(s) { NSSound.beep(); self.onReject?("이미 \(other.title)에 쓰는 단축키입니다."); return nil }
-            self.action.save(s); self.onReject?(""); self.stop()
+            self.action.save(s); self.onReject?(""); self.onSave?(); self.stop()
             return nil
         }
     }
@@ -568,6 +576,8 @@ final class SettingsPage: NSObject {
     let permLabels = Permission.all.map { _ in label("", 12, .regular, Palette.secondary) }
     let recorders = ShortcutAction.allCases.map(ShortcutRecorder.init)
     let system = NSSwitch()
+    let gestures = NSSwitch()
+    let gestureNote = label("", 12, .medium, Palette.warning)
     let allowAccess: NSSwitch
     let preventSleep: NSSwitch
     let loginItem = NSSwitch()
@@ -624,11 +634,17 @@ final class SettingsPage: NSObject {
         for r in recorders {
             r.onStart = { [weak self] current in self?.recorders.filter { $0 !== current }.forEach { $0.stop() } }
             r.onReject = { [weak self] text in self?.keyNote.stringValue = text }
+            if r.action == .fullScreen { r.onSave = { [weak self] in self?.showGestures() } }
             keyRows.append(settingRow(r.action.title, "원격 화면을 보는 동안 이 Mac에서 처리하고 상대 Mac으로 보내지 않습니다.", [r.caps, r.button]))
         }
         system.state = ShortcutAction.sendsSystem() ? .on : .off
         system.target = self; system.action = #selector(systemChanged)
         keyRows.append(settingRow("시스템 단축키를 원격으로 보내기", "⌘Tab, ⌘Space, ⌃화살표를 상대 Mac으로 보냅니다. 기기 제어 및 데이터 접근 권한이 필요합니다. 끄면 이 Mac에서 실행됩니다.", [system]))
+        gestures.target = self; gestures.action = #selector(gesturesChanged)
+        gestureNote.lineBreakMode = .byWordWrapping; gestureNote.maximumNumberOfLines = 0
+        gestureNote.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        keyRows.append(settingRow("제스처 입력 넘기기", nil, [gestures], note: gestureNote))
+        showGestures()
         codecPopup.addItems(withTitles: ["자동", "H.264", "HEVC (H.265)"])
         bitratePopup.addItems(withTitles: ["자동 (8 Mbps)", "5 Mbps", "10 Mbps", "20 Mbps", "35 Mbps", "50 Mbps"])
         resolutionPopup.addItems(withTitles: ["1080p (1920×1080)", "1440p (2560×1440)", "원본 (최대 3840×2400)"])
@@ -729,6 +745,13 @@ final class SettingsPage: NSObject {
     }
     @objc func open(_ sender: NSButton) { Permission.all[sender.tag].openSettings() }
     @objc func systemChanged() { UserDefaults.standard.set(system.state == .on, forKey: ShortcutAction.systemKey); onSystemChanged?() }
+    @objc func gesturesChanged() { UserDefaults.standard.set(gestures.state == .on, forKey: ShortcutAction.gesturesKey); showGestures(); onSystemChanged?() }
+    func showGestures() {
+        let on = ShortcutAction.sendsGestures()
+        gestures.state = on ? .on : .off
+        gestureNote.stringValue = ShortcutAction.gestureWarning()
+        gestureNote.isHidden = !on
+    }
     @objc func loginItemChanged() {
         do {
             if loginItem.state == .on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }

@@ -207,10 +207,10 @@ final class Viewer: NSView {
     override func rightMouseDragged(with e: NSEvent) { mouse(e, .move) }
     override func otherMouseDragged(with e: NSEvent) { mouse(e, .move) }
     override func scrollWheel(with e: NSEvent) { mouse(e, .scroll) }
-    override func magnify(with e: NSEvent) { gesture(e) }
-    override func rotate(with e: NSEvent) { gesture(e) }
-    override func swipe(with e: NSEvent) { gesture(e) }
-    override func smartMagnify(with e: NSEvent) { gesture(e) }
+    override func magnify(with e: NSEvent) { if ShortcutAction.sendsGestures() { gesture(e) } else { super.magnify(with: e) } }
+    override func rotate(with e: NSEvent) { if ShortcutAction.sendsGestures() { gesture(e) } else { super.rotate(with: e) } }
+    override func swipe(with e: NSEvent) { if ShortcutAction.sendsGestures() { gesture(e) } else { super.swipe(with: e) } }
+    override func smartMagnify(with e: NSEvent) { if ShortcutAction.sendsGestures() { gesture(e) } else { super.smartMagnify(with: e) } }
     func gesture(_ e: NSEvent) {
         guard window?.isKeyWindow == true, window?.firstResponder === self else { return }
         let r = contentRect
@@ -853,6 +853,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let global = NSEvent.mouseLocation
         guard inSession, let rs = remoteScreen(at: global), let kind = Self.pointerKind(e.type) else { return e }
+        if kind == .gesture, !ShortcutAction.sendsGestures() { return e }
         let windowPoint = rs.window.convertPoint(fromScreen: global)
         if kind == .move {
             for o in remoteScreens {
@@ -1443,7 +1444,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func updateSystemInput() {
         let remote = forwardingKeys && NSApp.isActive && AXIsProcessTrusted()
         hotKeys.set(remote && ShortcutAction.sendsSystem())
-        dockTap.set(remote && hostDockGesture && DockGesture.supported)
+        dockTap.set(remote && hostDockGesture && DockGesture.supported && ShortcutAction.sendsGestures())
     }
     func stopHost() {
         qualityWait?.cancel(); qualityWait = nil; awaitedPeer = nil
