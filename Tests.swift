@@ -845,6 +845,25 @@ func virtualDisplayTests() {
         require(!CGDisplayBounds(vid).intersects(CGDisplayBounds(id)), "VirtualDisplay overlaps an existing screen")
     }
 
+    // Exercise the real mode API only on the disposable test display, never on the user's monitors.
+    let original = existingLayout([vid])
+    require(DisplayModeLease.acquire(vid, width: 2878, height: 1798, scale: 2) == nil, "unsupported mode should request a virtual fallback")
+    require(existingLayout([vid]) == original, "failed request changed the display")
+    let same = DisplayModeLease.acquire(vid, width: 2880, height: 1800, scale: 2)
+    require(same != nil, "current HiDPI mode rejected")
+    same?.restore()
+    let options = [kCGDisplayShowDuplicateLowResolutionModes as String: true] as CFDictionary
+    let modes = CGDisplayCopyAllDisplayModes(vid, options) as? [CGDisplayMode] ?? []
+    if let alternate = modes.first(where: { $0.isUsableForDesktopGUI() && $0.width == $0.pixelWidth && $0.height == $0.pixelHeight && $0.width <= 2880 && $0.height <= 1800 }) {
+        let lease = DisplayModeLease.acquire(vid, width: alternate.width, height: alternate.height, scale: 1)
+        require(lease != nil && CGDisplayCopyDisplayMode(vid)?.width == alternate.width, "1x switch failed")
+        let stream = HostStream(screen: 0)
+        stream.modeLease = lease
+        stream.stop(); stream.stop()
+        require(existingLayout([vid]) == original, "stream stop did not restore HiDPI mode")
+        print("PASS display mode switch and idempotent stream stop restore on test display")
+    } else { print("SKIP test display has no alternate desktop mode") }
+
     autoreleasepool {
         vd?.destroy()
         vd = nil
@@ -903,6 +922,12 @@ func multiScreenTests() throws {
     }
     let A = hd("A", main: true, x: 0), B = hd("B", x: 1920), L = hd("L", x: -1920), R = hd("R", x: 1920)
 
+    func fits(_ w: Int, _ h: Int, _ pw: Int, _ ph: Int, _ scale: Int) -> Bool {
+        DisplayModeLease.matches(width: w, height: h, pixelWidth: pw, pixelHeight: ph, requestedWidth: 3840, requestedHeight: 2160, scale: scale)
+    }
+    require(fits(1920, 1080, 3840, 2160, 2) && fits(3840, 2160, 3840, 2160, 1), "4K 1x and 2x")
+    require(!fits(1920, 1080, 3840, 2160, 1) && !fits(1920, 1080, 1920, 1080, 2), "wrong scale or backing size")
+    print("PASS physical display matching requires both logical size and backing pixels")
     var m = mapScreens(client: [cs(0, main: true, x: 0)], host: [A, B], singleScreenVirtual: false)
     require(m == ScreenAssignment(sources: [0: .physical("A")], unused: ["B"]), "one viewer screen copies host main: \(m)")
     m = mapScreens(client: [cs(0, main: true, x: 0)], host: [A, B], singleScreenVirtual: true)

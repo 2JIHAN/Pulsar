@@ -279,10 +279,15 @@ final class HostStream {
     // Replaced by a live video restart; the stream, its source and its virtual display stay.
     var capture = Capture()
     var virtualDisplay: VirtualDisplay?
+    var modeLease: DisplayModeLease?
     var source: ScreenSource?
     var size: (Int, Int, Int)?
     init(screen: Int) { self.screen = screen }
-    func stop() { capture.stop(); virtualDisplay?.destroy(); virtualDisplay = nil }
+    func stop() {
+        capture.stop()
+        virtualDisplay?.destroy(); virtualDisplay = nil
+        modeLease?.restore(); modeLease = nil
+    }
 }
 // A borderless window that becomes a macOS full-screen Space of its own, like Parsec, so the session
 // shows up in Mission Control and stays one swipe away from the desktop.
@@ -809,10 +814,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         for rs in remoteScreens { rs.view.setMonitors(choices, current: current(rs.id)) }
         sessionView.setMonitors(choices, current: current(0))
     }
-    var currentChoices: [Int: String] { Dictionary((screenMap?.screens ?? []).map { ($0.clientScreenId, $0.hostDisplayId) }, uniquingKeysWith: { a, _ in a }) }
+    // Automatic virtual fallbacks must not pin this screen to a virtual desktop on the next connection.
+    var currentChoices: [Int: String] {
+        var choices = [Int: String]()
+        for entry in screenMap?.screens ?? [] {
+            if entry.kind == .physical { choices[entry.clientScreenId] = entry.hostDisplayId }
+            else if let saved = clientScreens.first(where: { $0.id == entry.clientScreenId })?.show {
+                choices[entry.clientScreenId] = saved
+            }
+        }
+        return choices
+    }
     @objc func switchMonitor(_ sender: NSPopUpButton) {
         guard screenMap != nil, let wire = sender.selectedItem?.representedObject as? String, clientScreens.indices.contains(sender.tag) else { return }
         outbound?.send(ScreenSwitch(clientScreenId: sender.tag, show: wire).wireMessage())
+        clientScreens[sender.tag].show = wire
         var choices = currentChoices; choices[sender.tag] = wire
         layoutChosen = true
         ScreenLayoutMemory.save(host: layoutHost, screens: clientScreens, choices: choices)
@@ -1030,7 +1046,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func stopStreams() {
         cursorTracker.stop()
-        for s in streams { s.stop() }
+        for s in streams.reversed() { s.stop() }
         streams = []; streamRequest = nil; injector.rects = [:]
         stopAudio(); hostAudio = nil; lastEffective = nil
     }
@@ -1119,6 +1135,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         let assignment = mapScreens(client: screens, host: HostDisplay.streamable(HostDisplay.online()), singleScreenVirtual: request?.virtualDisplay?.enabled ?? false)
         for c in screens {
+            guard host.active === p else { return }
             startStream(for: p, request: request, screen: c.id, streamed: true, source: assignment.sources[c.id] ?? .virtual, size: (c.pixelWidth, c.pixelHeight, c.scale))
         }
     }
@@ -1143,16 +1160,23 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         capture.onError = { [weak self, weak p] message in guard let self, current() else { return }; p?.close(); self.statusText = message }
         var target: CGDirectDisplayID?
-        var vdFallback = false
-        switch source {
-        case .virtual?:
-            if s.virtualDisplay == nil {
-                if let size, let vd = VirtualDisplay(width: size.0, height: size.1, scale: size.2) { s.virtualDisplay = vd } else { vdFallback = true }
+        var needsVirtual = source == .virtual
+        if case .physical(let id) = source {
+            target = HostDisplay.streamable(HostDisplay.online()).first { $0.id == id }?.cgID
+            // A quality restart keeps the session's mode. Guests cannot reconfigure the host desktop.
+            if existing == nil, p.kind == .owner, let size, let target,
+               !streams.contains(where: { $0 !== s && $0.source == source }) {
+                s.modeLease = DisplayModeLease.acquire(target, width: size.0, height: size.1, scale: size.2)
+                needsVirtual = s.modeLease == nil
             }
-        case .physical(let id)?:
-            target = HostDisplay.online().first { $0.id == id }?.cgID
-        case nil: break
         }
+        // Keep the paired display as the fallback if creation or capture of the virtual one fails.
+        if needsVirtual, s.virtualDisplay == nil, let size {
+            let display = VirtualDisplay(width: size.0, height: size.1, scale: size.2)
+            guard current() else { display?.destroy(); return }
+            s.virtualDisplay = display
+        }
+        var vdFallback = needsVirtual && s.virtualDisplay == nil
         let (ceiling, floor) = bitrateShare(request)
         Task { @MainActor in
             let alive = current
@@ -1164,7 +1188,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     } catch where alive() {
                         s.virtualDisplay?.destroy(); s.virtualDisplay = nil
                         vdFallback = true
-                        actual = try await capture.start(request: request, targetDisplayID: nil, bitrateCeilingBps: ceiling, bitrateFloorBps: floor, clientScale: size?.2)
+                        actual = try await capture.start(request: request, targetDisplayID: target, bitrateCeilingBps: ceiling, bitrateFloorBps: floor, clientScale: size?.2)
                     }
                 } else {
                     actual = try await capture.start(request: request, targetDisplayID: target, bitrateCeilingBps: ceiling, bitrateFloorBps: floor, clientScale: size?.2)
@@ -1174,7 +1198,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if let cur = self.streamRequest, cur.bitrate != request?.bitrate || cur.adaptive != request?.adaptive { self.applyBitrate(capture, cur) }
                 if request != nil { let q = self.decorated(actual); self.lastEffective = q; p.send(q.wireMessage()) }
                 if streamed { p.send(self.hostScreenMap().wireMessage()) }
-                let fallbackNote = vdFallback ? " 가상 화면을 만들지 못해 기본 화면을 전송합니다." : ""
+                let fallbackNote = vdFallback ? " 가상 화면을 사용할 수 없어 실제 화면을 전송합니다." : ""
                 let count = self.streams.count > 1 ? " 화면 \(self.streams.count)개," : ""
                 self.statusText = prefix + " 화면 전송 중 (\(count)\(actual.summary), \(inputNote))." + fallbackNote
             } catch {

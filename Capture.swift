@@ -153,6 +153,82 @@ func hostTimeMs(since start: UInt64, now: UInt64 = mach_absolute_time()) -> Doub
     guard start > 0, now > start else { return 0 }
     return Double(now - start) * Double(hostTimebase.numer) / Double(hostTimebase.denom) / 1_000_000
 }
+final class DisplayModeLease {
+    private let lock = NSLock()
+    private var undo: (() -> Void)?
+    private init(_ undo: (() -> Void)? = nil) { self.undo = undo }
+
+    // Requests use backing pixels. An odd dimension cannot match a 2x mode exactly.
+    static func matches(width: Int, height: Int, pixelWidth: Int, pixelHeight: Int,
+                        requestedWidth: Int, requestedHeight: Int, scale: Int) -> Bool {
+        (scale == 1 || scale == 2) && width > 0 && height > 0 &&
+        pixelWidth == requestedWidth && pixelHeight == requestedHeight &&
+        pixelWidth % scale == 0 && pixelHeight % scale == 0 &&
+        width == pixelWidth / scale && height == pixelHeight / scale
+    }
+
+    static func acquire(_ id: CGDirectDisplayID, width: Int, height: Int, scale: Int) -> DisplayModeLease? {
+        func fits(_ mode: CGDisplayMode) -> Bool {
+            matches(width: mode.width, height: mode.height, pixelWidth: mode.pixelWidth,
+                    pixelHeight: mode.pixelHeight, requestedWidth: width, requestedHeight: height, scale: scale)
+        }
+        guard let original = CGDisplayCopyDisplayMode(id) else { return nil }
+        if fits(original) { return DisplayModeLease() }
+        let options = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
+        guard let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue(),
+              let modes = CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode] else { return nil }
+        let candidates = modes.filter {
+            fits($0) && $0.isUsableForDesktopGUI() && $0.ioFlags & UInt32(kDisplayModeSafeFlag) != 0
+        }
+        guard let target = candidates.min(by: {
+            abs($0.refreshRate - original.refreshRate) < abs($1.refreshRate - original.refreshRate)
+        }) else { return nil }
+
+        func sameDisplay() -> Bool {
+            CGDisplayIsOnline(id) != 0 && CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() == uuid
+        }
+        func restoreOriginal() {
+            // Adding another virtual display can invalidate cached mode objects.
+            let fresh = CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode]
+            let mode = fresh?.first { $0.width == original.width && $0.height == original.height &&
+                $0.pixelWidth == original.pixelWidth && $0.pixelHeight == original.pixelHeight &&
+                $0.ioFlags == original.ioFlags && abs($0.refreshRate - original.refreshRate) < 0.01 }
+            _ = apply(mode ?? original, to: id)
+        }
+        guard sameDisplay() else { return nil }
+        let changed = apply(target, to: id)
+        guard sameDisplay() else { return nil }
+        guard changed, let applied = CGDisplayCopyDisplayMode(id), fits(applied) else {
+            restoreOriginal()
+            return nil
+        }
+        return DisplayModeLease {
+            guard sameDisplay(), let current = CGDisplayCopyDisplayMode(id), fits(current),
+                  current.ioDisplayModeID == applied.ioDisplayModeID,
+                  current.refreshRate == applied.refreshRate else { return }
+            restoreOriginal()
+        }
+    }
+
+    private static func apply(_ mode: CGDisplayMode, to id: CGDirectDisplayID) -> Bool {
+        var config: CGDisplayConfigRef?
+        guard CGBeginDisplayConfiguration(&config) == .success, let config else { return false }
+        guard CGConfigureDisplayWithDisplayMode(config, id, mode, nil) == .success else {
+            CGCancelDisplayConfiguration(config)
+            return false
+        }
+        return CGCompleteDisplayConfiguration(config, .forSession) == .success
+    }
+
+    func restore() {
+        lock.lock()
+        let action = undo
+        undo = nil
+        lock.unlock()
+        action?()
+    }
+}
+
 final class VirtualDisplay {
     static var isAvailable: Bool { PulsarVirtualDisplayAPIAvailable() }
     private var handle: NSObject?

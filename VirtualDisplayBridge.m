@@ -1,6 +1,5 @@
 #import "VirtualDisplayBridge.h"
 #import <objc/runtime.h>
-#import <stdatomic.h>
 #import <math.h>
 #import <limits.h>
 
@@ -27,7 +26,6 @@
 @property(readonly) unsigned int displayID;
 @end
 
-static atomic_uint nextVirtualDisplaySerial = 0;
 
 BOOL PulsarVirtualDisplayAPIAvailable(void) {
     NSDictionary<NSString *, NSArray<NSString *> *> *required = @{
@@ -253,7 +251,8 @@ NSObject * _Nullable PulsarCreateVirtualDisplay(unsigned int pixelWidth, unsigne
     PulsarPriorLayout prior = {0};
     if (!PulsarCaptureLayout(&prior)) { PulsarReleaseLayout(&prior); return nil; }
     @try {
-    unsigned int serial = atomic_fetch_add(&nextVirtualDisplaySerial, 1) + 1;
+    // Reusing serial 1 across launches can restore an old mirror group before mode selection.
+    unsigned int serial = arc4random_uniform(0x7ffffffe) + 1;
     CGVirtualDisplayDescriptor *descriptor = [[NSClassFromString(@"CGVirtualDisplayDescriptor") alloc] init];
     if (!descriptor) return nil;
     descriptor.vendorID = 0x5055;
