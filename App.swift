@@ -126,11 +126,25 @@ final class Viewer: NSView {
     var tracksMouse = true
     override var acceptsFirstResponder: Bool { true }
     override var isFlipped: Bool { true }
+    static func fittedVideo(_ size: CGSize, in area: NSRect) -> NSRect {
+        guard size.width > 0, size.height > 0, !area.isEmpty else { return .zero }
+        let scale = min(area.width / size.width, area.height / size.height)
+        let w = size.width * scale, h = size.height * scale
+        return NSRect(x: area.midX - w / 2, y: area.midY - h / 2, width: w, height: h)
+    }
     var contentRect: NSRect {
-        let size = videoSize
-        guard size.width > 0, size.height > 0 else { return .zero }
-        let s = min(bounds.width / size.width, bounds.height / size.height)
-        return NSRect(x: (bounds.width - size.width * s) / 2, y: (bounds.height - size.height * s) / 2, width: size.width * s, height: size.height * s)
+        guard let window = window as? ScreenWindow, let screen = window.screen else {
+            return Self.fittedVideo(videoSize, in: bounds)
+        }
+        // A full-screen Space can already exclude the notch. Intersect in view coordinates
+        // instead of subtracting the menu bar twice or assuming the window starts at (0,0).
+        let frame = screen.frame, insets = screen.safeAreaInsets
+        let top = NSApp.presentationOptions.contains(.hideMenuBar) ? frame.maxY : screen.visibleFrame.maxY
+        let safe = NSRect(x: frame.minX + insets.left, y: frame.minY + insets.bottom,
+                          width: frame.width - insets.left - insets.right,
+                          height: min(frame.maxY - insets.top, top) - frame.minY - insets.bottom)
+        let onScreen = convert(window.convertFromScreen(safe), from: nil)
+        return Self.fittedVideo(videoSize, in: bounds.intersection(safeAreaRect).intersection(onScreen))
     }
     // Returns false for a frame that must close the connection. Non-keyframes without a usable
     // decoder state are skipped until the next keyframe: a 0.10+ host sends one when asked (a 60 s
@@ -166,7 +180,7 @@ final class Viewer: NSView {
         // The layer frame is already the aspect-fit contentRect; resizeAspect also keeps the first frame
         // of a new size undistorted until the next layout moves the frame.
         if display.superlayer == nil { wantsLayer = true; display.videoGravity = .resizeAspect; layer?.addSublayer(display) }
-        CATransaction.begin(); CATransaction.setDisableActions(true); display.frame = contentRect; CATransaction.commit()
+        CATransaction.begin(); CATransaction.setDisableActions(true); display.frame = convertToLayer(contentRect); CATransaction.commit()
     }
     override func draw(_ dirtyRect: NSRect) {
         NSColor.black.setFill(); bounds.fill()
@@ -762,10 +776,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         guard presentation == .screens, anyFullScreen else { return }
         NSApp.presentationOptions = [.fullScreen, .hideDock, .hideMenuBar]
     }
+    private func refreshVideoLayout(_ notification: Notification) {
+        guard let window = notification.object as? ScreenWindow else { return }
+        remoteScreens.first { $0.window === window }?.viewer.needsLayout = true
+    }
+    func windowDidMove(_ notification: Notification) { refreshVideoLayout(notification) }
+    func windowDidChangeScreen(_ notification: Notification) { refreshVideoLayout(notification) }
+    func windowDidResize(_ notification: Notification) { refreshVideoLayout(notification) }
     func windowDidEnterFullScreen(_ notification: Notification) {
         guard let w = notification.object as? NSWindow, remoteScreens.contains(where: { $0.window === w }) else { return }
         if w === fullScreenTransition { fullScreenTransition = nil }
-        hideMenuBarInFullScreen(); nextFullScreenTransition()
+        hideMenuBarInFullScreen(); refreshVideoLayout(notification); nextFullScreenTransition()
     }
     func windowDidExitFullScreen(_ notification: Notification) {
         guard let w = notification.object as? NSWindow, remoteScreens.contains(where: { $0.window === w }) else { return }

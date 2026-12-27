@@ -1217,6 +1217,19 @@ func latencyTests() throws {
     let aspect = Viewer(frame: NSRect(x: 0, y: 0, width: 1000, height: 1000)); aspect.videoSize = CGSize(width: 2560, height: 1440); aspect.layout()
     let r = aspect.contentRect
     require(aspect.display.videoGravity == .resizeAspect && aspect.display.frame == r && abs(r.width / r.height - 2560.0 / 1440) < 0.001 && r.minY == 218.75, "aspect \(r)")
+    let video = CGSize(width: 2304, height: 1440)
+    let mac = NSRect(x: 0, y: 0, width: 1512, height: 982)
+    let safe = NSRect(x: 0, y: 37, width: 1512, height: 945)
+    require(Viewer.fittedVideo(video, in: mac.intersection(safe)) == safe, "notch clearance with visible bottom edge")
+    let insetWindow = NSRect(origin: .zero, size: safe.size)
+    require(Viewer.fittedVideo(video, in: insetWindow) == insetWindow, "do not subtract menu bar twice")
+    let clipped = mac.intersection(NSRect(x: 0, y: 0, width: 1512, height: 952))
+    let fit = Viewer.fittedVideo(video, in: clipped)
+    require(fit.maxY <= clipped.maxY && fit.minY >= clipped.minY && fit.width == 1512, "window displaced below screen")
+    let event = NSEvent.mouseEvent(with: .mouseMoved, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0, context: nil, eventNumber: 0, clickCount: 0, pressure: 0)!
+    let bottom = Viewer.inputMessage(event, .move, point: NSPoint(x: safe.midX, y: safe.maxY), rect: safe)
+    require(bottom.x == 0.5 && bottom.y == 1, "bottom input follows fitted video")
+    print("PASS MacBook full-screen notch, pre-inset Space, bottom clipping and pointer alignment")
     print("PASS viewer layer frame is the aspect-fit rect \(r) for 2560x1440 in 1000x1000, gravity resizeAspect")
 
     for codec in [ResolvedCodec.h264, .hevc] where codec == .h264 || VideoEncoder.supportsHardwareHEVC {
