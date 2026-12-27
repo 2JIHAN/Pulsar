@@ -843,7 +843,6 @@ struct StreamQualityPreferences: Equatable {
     var bitrate: BitrateOption = .auto
     var maxResolution: MaxResolutionOption = .p1080
     var fps: FPSOption = .fps30
-    var singleScreenVirtual: Bool = false
     var edgeReturn: Bool = true
     var remoteSide: EdgeSide = .right
     var adaptiveBitrate: Bool = true
@@ -858,7 +857,6 @@ struct StreamQualityPreferences: Equatable {
     private static let resolutionKey = "quality.maxResolution"
     private static let fpsKey = "quality.fps"
     // A new key: 0.8 saved the old default (on) whenever any quality control changed.
-    private static let virtualDisplayKey = "quality.singleScreenVirtual"
     private static let edgeReturnKey = "session.edgeReturn"
     private static let adaptiveKey = "quality.adaptiveBitrate"
     private static let activeScreenKey = "session.activeScreenOnly"
@@ -870,7 +868,6 @@ struct StreamQualityPreferences: Equatable {
         if d.object(forKey: bitrateKey) != nil, let v = BitrateOption(rawValue: d.integer(forKey: bitrateKey)) { p.bitrate = v }
         if let raw = d.string(forKey: resolutionKey), let v = MaxResolutionOption(rawValue: raw) { p.maxResolution = v }
         if d.object(forKey: fpsKey) != nil, let v = FPSOption(rawValue: d.integer(forKey: fpsKey)) { p.fps = v }
-        if d.object(forKey: virtualDisplayKey) != nil { p.singleScreenVirtual = d.bool(forKey: virtualDisplayKey) }
         p.remoteSide = EdgeSide(rawValue: d.string(forKey: "session.remoteSide") ?? "") ?? .right
         if d.object(forKey: edgeReturnKey) != nil { p.edgeReturn = d.bool(forKey: edgeReturnKey) }
         if d.object(forKey: adaptiveKey) != nil { p.adaptiveBitrate = d.bool(forKey: adaptiveKey) }
@@ -884,7 +881,6 @@ struct StreamQualityPreferences: Equatable {
         d.set(bitrate.rawValue, forKey: Self.bitrateKey)
         d.set(maxResolution.rawValue, forKey: Self.resolutionKey)
         d.set(fps.rawValue, forKey: Self.fpsKey)
-        d.set(singleScreenVirtual, forKey: Self.virtualDisplayKey)
         d.set(remoteSide.rawValue, forKey: "session.remoteSide")
         d.set(edgeReturn, forKey: Self.edgeReturnKey)
         d.set(adaptiveBitrate, forKey: Self.adaptiveKey)
@@ -976,13 +972,13 @@ struct ScreenAssignment: Equatable {
 }
 // Remembered choices first, then host main -> client main, then the closest horizontal offsets from main.
 // `host` must already be streamable displays.
-func mapScreens(client: [ClientScreen], host: [HostDisplay], singleScreenVirtual: Bool) -> ScreenAssignment {
+func mapScreens(client: [ClientScreen], host: [HostDisplay]) -> ScreenAssignment {
     var sources = [Int: ScreenSource](), used = Set<String>()
     let known = Set(host.map(\.id))
     for c in client.sorted(by: { $0.id < $1.id }) {
         guard let wire = c.show, let s = ScreenSource(wire: wire) else { continue }
         switch s {
-        case .virtual: sources[c.id] = .virtual
+        case .virtual: continue
         case .physical(let id) where known.contains(id) && !used.contains(id): sources[c.id] = s; used.insert(id)
         case .physical: break
         }
@@ -990,7 +986,7 @@ func mapScreens(client: [ClientScreen], host: [HostDisplay], singleScreenVirtual
     let hostMain = host.first(where: \.isMain) ?? host.first
     if client.count == 1 {
         if sources[client[0].id] == nil {
-            sources[client[0].id] = singleScreenVirtual ? .virtual : hostMain.map { .physical($0.id) } ?? .virtual
+            sources[client[0].id] = hostMain.map { .physical($0.id) }
         }
         return ScreenAssignment(sources: sources, unused: host.map(\.id).filter { !used.contains($0) && sources[client[0].id] != .physical($0) })
     }
@@ -1009,7 +1005,9 @@ func mapScreens(client: [ClientScreen], host: [HostDisplay], singleScreenVirtual
             sources[p.client] = .physical(host[p.host].id); used.insert(host[p.host].id)
         }
     }
-    for c in client where sources[c.id] == nil { sources[c.id] = .virtual }
+    for c in client where sources[c.id] == nil {
+        sources[c.id] = hostMain.map { .physical($0.id) }
+    }
     return ScreenAssignment(sources: sources, unused: host.map(\.id).filter { !used.contains($0) })
 }
 

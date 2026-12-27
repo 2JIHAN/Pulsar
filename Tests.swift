@@ -189,7 +189,7 @@ func runSelfTests() {
         print("PASS symbolic hot key mode push/pop balanced with the pushed token, no double pop")
         uiModelTests()
         hostingTests()
-        virtualDisplayTests()
+        // Virtual displays are disabled for this release.
         let test = TLSTest(secret: decoded.secret); test.start(); dispatchMain()
     } catch { print("FAIL pure protocol tests"); exit(1) }
 }
@@ -464,7 +464,7 @@ func qualityTests() {
     let suite = "com.tamcut.Pulsar.qualitytest.\(UUID().uuidString)", defaults = UserDefaults(suiteName: suite)!
     defer { defaults.removePersistentDomain(forName: suite) }
     precondition(StreamQualityPreferences.load(defaults) == StreamQualityPreferences())
-    let saved = StreamQualityPreferences(codec: .hevc, chroma: .yuv444, bitrate: .mbps35, maxResolution: .native, fps: .fps60, singleScreenVirtual: true, edgeReturn: false)
+    let saved = StreamQualityPreferences(codec: .hevc, chroma: .yuv444, bitrate: .mbps35, maxResolution: .native, fps: .fps60, edgeReturn: false)
     saved.save(defaults)
     precondition(StreamQualityPreferences.load(defaults) == saved)
     precondition(StreamQualityPreferences(codec: .h264, chroma: .yuv444, bitrate: .auto, maxResolution: .p1080, fps: .fps30).request(hevcDecode: true).chroma == .yuv420)
@@ -847,8 +847,8 @@ func virtualDisplayTests() {
 
     // Exercise the real mode API only on the disposable test display, never on the user's monitors.
     let original = existingLayout([vid])
-    require(DisplayModeLease.acquire(vid, width: 2878, height: 1798, scale: 2) == nil, "unsupported mode should request a virtual fallback")
-    require(existingLayout([vid]) == original, "failed request changed the display")
+    require(DisplayModeLease.acquire(vid, width: 2878, height: 1798, scale: 2) != nil, "nearby request should retain the current closest mode")
+    require(existingLayout([vid]) == original, "nearby request changed the closest mode")
     let same = DisplayModeLease.acquire(vid, width: 2880, height: 1800, scale: 2)
     require(same != nil, "current HiDPI mode rejected")
     same?.restore()
@@ -928,27 +928,33 @@ func multiScreenTests() throws {
     require(fits(1920, 1080, 3840, 2160, 2) && fits(3840, 2160, 3840, 2160, 1), "4K 1x and 2x")
     require(!fits(1920, 1080, 3840, 2160, 1) && !fits(1920, 1080, 1920, 1080, 2), "wrong scale or backing size")
     print("PASS physical display matching requires both logical size and backing pixels")
-    var m = mapScreens(client: [cs(0, main: true, x: 0)], host: [A, B], singleScreenVirtual: false)
+    func score(_ w: Int, _ h: Int, _ scale: Int) -> Double {
+        DisplayModeLease.distance(width: w, height: h, scale: scale, requestedWidth: 3024, requestedHeight: 1964, requestedScale: 2)
+    }
+    require(score(1512, 982, 2) == 0 && score(1440, 900, 2) < score(1440, 900, 1), "exact and Retina preference")
+    require(score(1440, 900, 2) < score(1920, 1080, 2) && score(1440, 900, 2) < score(2560, 1440, 1), "nearest workspace for 3024x1964")
+    let stale = [cs(0, main: true, x: 0, show: "virtual")]
+    require(mapScreens(client: stale, host: [A]).sources[0] == .physical("A"), "virtual off overrides saved virtual")
+    print("PASS nearest physical workspace and virtual off overrides saved virtual")
+    var m = mapScreens(client: [cs(0, main: true, x: 0)], host: [A, B])
     require(m == ScreenAssignment(sources: [0: .physical("A")], unused: ["B"]), "one viewer screen copies host main: \(m)")
-    m = mapScreens(client: [cs(0, main: true, x: 0)], host: [A, B], singleScreenVirtual: true)
-    require(m == ScreenAssignment(sources: [0: .virtual], unused: ["A", "B"]), "one viewer screen with the virtual setting: \(m)")
-    m = mapScreens(client: [cs(0, main: true, x: 0), cs(1, x: 1512)], host: [A], singleScreenVirtual: false)
-    require(m == ScreenAssignment(sources: [0: .physical("A"), 1: .virtual], unused: []), "host1/client2: \(m)")
-    m = mapScreens(client: [cs(0, main: true, x: 0), cs(1, x: 1512)], host: [hd("A", main: true, x: 0), hd("B", x: -1920)], singleScreenVirtual: false)
+    m = mapScreens(client: [cs(0, main: true, x: 0), cs(1, x: 1512)], host: [A])
+    require(m == ScreenAssignment(sources: [0: .physical("A"), 1: .physical("A")], unused: []), "host1/client2: \(m)")
+    m = mapScreens(client: [cs(0, main: true, x: 0), cs(1, x: 1512)], host: [hd("A", main: true, x: 0), hd("B", x: -1920)])
     require(m == ScreenAssignment(sources: [0: .physical("A"), 1: .physical("B")], unused: []), "host2/client2 with mirrored arrangement: \(m)")
-    m = mapScreens(client: [cs(0, main: true, x: 0), cs(1, x: 1512)], host: [L, A, R], singleScreenVirtual: false)
+    m = mapScreens(client: [cs(0, main: true, x: 0), cs(1, x: 1512)], host: [L, A, R])
     require(m == ScreenAssignment(sources: [0: .physical("A"), 1: .physical("R")], unused: ["L"]), "host3/client2 keeps the left display switchable: \(m)")
-    m = mapScreens(client: [cs(0, main: true, x: 0), cs(1, x: -1920, w: 1920, h: 1080), cs(2, x: 1512)], host: [A, B], singleScreenVirtual: false)
-    require(m == ScreenAssignment(sources: [0: .physical("A"), 1: .virtual, 2: .physical("B")], unused: []), "host2/client3 mixed: \(m)")
-    m = mapScreens(client: [cs(0, main: true, x: 0, show: "B"), cs(1, x: 1512, show: "A")], host: [A, B], singleScreenVirtual: false)
+    m = mapScreens(client: [cs(0, main: true, x: 0), cs(1, x: -1920, w: 1920, h: 1080), cs(2, x: 1512)], host: [A, B])
+    require(m == ScreenAssignment(sources: [0: .physical("A"), 1: .physical("A"), 2: .physical("B")], unused: []), "host2/client3 mixed: \(m)")
+    m = mapScreens(client: [cs(0, main: true, x: 0, show: "B"), cs(1, x: 1512, show: "A")], host: [A, B])
     require(m == ScreenAssignment(sources: [0: .physical("B"), 1: .physical("A")], unused: []), "remembered choices win: \(m)")
-    m = mapScreens(client: [cs(0, main: true, x: 0), cs(1, x: 1512, show: "GONE")], host: [A, B], singleScreenVirtual: false)
+    m = mapScreens(client: [cs(0, main: true, x: 0), cs(1, x: 1512, show: "GONE")], host: [A, B])
     require(m == ScreenAssignment(sources: [0: .physical("A"), 1: .physical("B")], unused: []), "missing remembered display falls back to the rule: \(m)")
-    m = mapScreens(client: [cs(0, main: true, x: 0, show: "A"), cs(1, x: 1512, show: "A")], host: [A, B], singleScreenVirtual: false)
+    m = mapScreens(client: [cs(0, main: true, x: 0, show: "A"), cs(1, x: 1512, show: "A")], host: [A, B])
     require(m == ScreenAssignment(sources: [0: .physical("A"), 1: .physical("B")], unused: []), "one physical display is not mapped twice: \(m)")
-    m = mapScreens(client: [cs(0, main: true, x: 0), cs(1, x: 1512)], host: [], singleScreenVirtual: false)
-    require(m == ScreenAssignment(sources: [0: .virtual, 1: .virtual], unused: []), "headless host gives virtual screens: \(m)")
-    print("PASS screen mapping: 1 screen copies host main (virtual when set), host1/client2, host2/client2 arrangement-independent, host3/client2 leaves 1 switchable, host2/client3 mixed, remembered/missing/duplicate choices, headless host")
+    m = mapScreens(client: [cs(0, main: true, x: 0), cs(1, x: 1512)], host: [])
+    require(m.sources.isEmpty, "headless host must not create unrequested virtual displays")
+    print("PASS screen mapping: 1 screen copies host main, host1/client2, host2/client2 arrangement-independent, host3/client2 leaves 1 switchable, host2/client3 mixed, remembered/missing/duplicate choices, headless host")
 
     let all = [A, B, hd("M", x: 1920, mirror: 1), hd("P", x: 3840, vendor: 0x5055), hd("T", x: 5760, vendor: 505), hd("S", x: 7680, active: false)]
     require(HostDisplay.streamable(all).map(\.id) == ["A", "B"], "mirrors, Pulsar/ThunderControl virtual and inactive displays excluded")
@@ -1101,10 +1107,10 @@ func multiScreenTests() throws {
     require(ScreenLayoutMemory.load(host: "mac-mini", screens: [cs(0, main: true, x: 0), cs(1, x: -1920, w: 1920, h: 1080)], d).isEmpty, "other arrangement has its own memory")
     var remembered = layout
     for i in remembered.indices { remembered[i].show = ScreenLayoutMemory.load(host: "mac-mini", screens: layout, d)[i] }
-    require(mapScreens(client: remembered, host: [A, B], singleScreenVirtual: false) == ScreenAssignment(sources: [0: .physical("B"), 1: .virtual], unused: ["A"]), "remembered layout reused")
-    require(mapScreens(client: remembered, host: [A], singleScreenVirtual: false) == ScreenAssignment(sources: [0: .physical("A"), 1: .virtual], unused: []), "saved display missing -> rule")
+    require(mapScreens(client: remembered, host: [A, B]) == ScreenAssignment(sources: [0: .physical("B"), 1: .physical("A")], unused: []), "remembered physical layout reused; virtual ignored")
+    require(mapScreens(client: remembered, host: [A]) == ScreenAssignment(sources: [0: .physical("A"), 1: .physical("A")], unused: []), "saved display missing -> rule")
     let prefs = StreamQualityPreferences.load(d)
-    require(!prefs.singleScreenVirtual && prefs.edgeReturn, "defaults: single-screen virtual off, edge return on")
+    require(prefs.edgeReturn, "default edge return on")
     print("PASS layout memory: per host and screen signature (sizes + offsets from main), follows screens across index changes, reused by the mapping, falls back when the saved display is gone")
 }
 

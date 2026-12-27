@@ -276,16 +276,14 @@ struct LiveStats {
 // One host display (or virtual display) streamed to one viewer screen.
 final class HostStream {
     let screen: Int
-    // Replaced by a live video restart; the stream, its source and its virtual display stay.
+    // Replaced by a live video restart; the stream, its source and its display mode stay.
     var capture = Capture()
-    var virtualDisplay: VirtualDisplay?
     var modeLease: DisplayModeLease?
     var source: ScreenSource?
     var size: (Int, Int, Int)?
     init(screen: Int) { self.screen = screen }
     func stop() {
         capture.stop()
-        virtualDisplay?.destroy(); virtualDisplay = nil
         modeLease?.restore(); modeLease = nil
     }
 }
@@ -807,8 +805,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     func refreshMonitorMenus() {
         guard let map = screenMap else { for b in boards { b.setMonitors([], current: nil) }; return }
-        // Agreed screen rules: host monitors pair with this Mac's screens, extra screens here get virtual displays
-        // automatically, and only host monitors left over (more there than screens here) are offered to switch to.
+        // Only surplus host monitors are offered for switching.
         let choices = map.switchable.count > clientScreens.count ? map.switchable.map { (title: $0.name, wire: $0.id) } : []
         func current(_ id: Int) -> String? { map.screens.first { $0.clientScreenId == id }?.hostDisplayId }
         for rs in remoteScreens { rs.view.setMonitors(choices, current: current(rs.id)) }
@@ -1125,22 +1122,21 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let codec = hostAudio { startAudio(for: p, codec: codec) }
         statusText = (p.greet ? "Tailscale로 연결됨." : "암호화 연결됨.") + " 화면 전송 준비 중…"
         guard let screens = request?.screens else {
-            let vd = request?.virtualDisplay.flatMap { $0.enabled ? ($0.width, $0.height, $0.scale) : nil }
-            startStream(for: p, request: request, screen: 0, streamed: false, source: vd == nil ? nil : .virtual, size: vd)
+            startStream(for: p, request: request, screen: 0, streamed: false, source: nil, size: nil)
             return
         }
         if request?.cursor == true {
             cursorTracker.send = { [weak self, weak p] u in if let self, let p, self.host.active === p { p.send(u.wireMessage()) } }
             cursorTracker.start()
         }
-        let assignment = mapScreens(client: screens, host: HostDisplay.streamable(HostDisplay.online()), singleScreenVirtual: request?.virtualDisplay?.enabled ?? false)
+        let assignment = mapScreens(client: screens, host: HostDisplay.streamable(HostDisplay.online()))
         for c in screens {
             guard host.active === p else { return }
-            startStream(for: p, request: request, screen: c.id, streamed: true, source: assignment.sources[c.id] ?? .virtual, size: (c.pixelWidth, c.pixelHeight, c.scale))
+            startStream(for: p, request: request, screen: c.id, streamed: true, source: assignment.sources[c.id], size: (c.pixelWidth, c.pixelHeight, c.scale))
         }
     }
     // `source` nil or a missing physical display captures the main display.
-    // `existing` restarts that stream's video capture in place (live quality change), keeping its source and virtual display.
+    // `existing` restarts that stream's video capture in place (live quality change), keeping its source and display mode.
     func startStream(for p: Peer, request: QualityRequest?, screen: Int, streamed: Bool, source: ScreenSource?, size: (Int, Int, Int)?, existing: HostStream? = nil) {
         let prefix = p.greet ? "Tailscale로 연결됨." : "암호화 연결됨."
         let inputNote = p.kind == .owner ? "같은 계정: 마우스·키보드 허용" : (guestInput.state == .on ? "연결코드: 마우스·키보드 허용" : "연결코드: 보기 전용")
@@ -1160,47 +1156,26 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         capture.onError = { [weak self, weak p] message in guard let self, current() else { return }; p?.close(); self.statusText = message }
         var target: CGDirectDisplayID?
-        var needsVirtual = source == .virtual
         if case .physical(let id) = source {
             target = HostDisplay.streamable(HostDisplay.online()).first { $0.id == id }?.cgID
             // A quality restart keeps the session's mode. Guests cannot reconfigure the host desktop.
             if existing == nil, p.kind == .owner, let size, let target,
                !streams.contains(where: { $0 !== s && $0.source == source }) {
                 s.modeLease = DisplayModeLease.acquire(target, width: size.0, height: size.1, scale: size.2)
-                needsVirtual = s.modeLease == nil
             }
         }
-        // Keep the paired display as the fallback if creation or capture of the virtual one fails.
-        if needsVirtual, s.virtualDisplay == nil, let size {
-            let display = VirtualDisplay(width: size.0, height: size.1, scale: size.2)
-            guard current() else { display?.destroy(); return }
-            s.virtualDisplay = display
-        }
-        var vdFallback = needsVirtual && s.virtualDisplay == nil
         let (ceiling, floor) = bitrateShare(request)
         Task { @MainActor in
             let alive = current
             do {
-                let actual: EffectiveQuality
-                if let vd = s.virtualDisplay {
-                    do {
-                        actual = try await capture.start(request: request, targetDisplayID: vd.displayID, isVirtual: true, fallbackPixelSize: (vd.pixelWidth, vd.pixelHeight), bitrateCeilingBps: ceiling, bitrateFloorBps: floor, clientScale: size?.2)
-                    } catch where alive() {
-                        s.virtualDisplay?.destroy(); s.virtualDisplay = nil
-                        vdFallback = true
-                        actual = try await capture.start(request: request, targetDisplayID: target, bitrateCeilingBps: ceiling, bitrateFloorBps: floor, clientScale: size?.2)
-                    }
-                } else {
-                    actual = try await capture.start(request: request, targetDisplayID: target, bitrateCeilingBps: ceiling, bitrateFloorBps: floor, clientScale: size?.2)
-                }
+                let actual = try await capture.start(request: request, targetDisplayID: target, bitrateCeilingBps: ceiling, bitrateFloorBps: floor, clientScale: size?.2)
                 guard alive() else { self.discard(capture, of: s); return }
                 // A bitrate change that arrived while this capture was starting.
                 if let cur = self.streamRequest, cur.bitrate != request?.bitrate || cur.adaptive != request?.adaptive { self.applyBitrate(capture, cur) }
                 if request != nil { let q = self.decorated(actual); self.lastEffective = q; p.send(q.wireMessage()) }
                 if streamed { p.send(self.hostScreenMap().wireMessage()) }
-                let fallbackNote = vdFallback ? " 가상 화면을 사용할 수 없어 실제 화면을 전송합니다." : ""
                 let count = self.streams.count > 1 ? " 화면 \(self.streams.count)개," : ""
-                self.statusText = prefix + " 화면 전송 중 (\(count)\(actual.summary), \(inputNote))." + fallbackNote
+                self.statusText = prefix + " 화면 전송 중 (\(count)\(actual.summary), \(inputNote))."
             } catch {
                 guard alive() else { self.discard(capture, of: s); return }
                 s.stop()
@@ -1217,9 +1192,6 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let displays = HostDisplay.streamable(HostDisplay.online())
         let entries = streams.sorted { $0.screen < $1.screen }.map { s -> ScreenMap.Entry in
             let w = max(2, s.capture.outputSize.width), h = max(2, s.capture.outputSize.height)
-            if s.virtualDisplay != nil {
-                return ScreenMap.Entry(clientScreenId: s.screen, kind: .virtual, hostDisplayName: "가상 화면", hostDisplayId: ScreenSource.virtualWire, pixelWidth: w, pixelHeight: h)
-            }
             let d = displays.first { $0.cgID == s.capture.displayID }
             return ScreenMap.Entry(clientScreenId: s.screen, kind: .physical, hostDisplayName: String((d?.name ?? "기본 화면").prefix(128)),
                                    hostDisplayId: d?.id ?? "display-\(s.capture.displayID)", pixelWidth: w, pixelHeight: h)
@@ -1251,6 +1223,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         if data.first == ScreenSwitch.messageType {
             guard let sw = ScreenSwitch.decodeWire(data), let req = streamRequest, let c = req.screens?.first(where: { $0.id == sw.clientScreenId }) else { p.close(); return }
+            if sw.show == ScreenSource.virtualWire { return }
             if let old = streams.first(where: { $0.screen == c.id }) { old.stop(); streams.removeAll { $0 === old }; injector.rects[c.id] = nil }
             startStream(for: p, request: req, screen: c.id, streamed: true, source: ScreenSource(wire: sw.show), size: (c.pixelWidth, c.pixelHeight, c.scale))
             return
@@ -1307,9 +1280,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let used = prefs.activeScreenOnly ? [active].compactMap { $0 } : NSScreen.screens
             if !self.inSession { self.clientScreens = ClientScreen.list(used); self.layoutHost = self.peerName }
             let saved = ScreenLayoutMemory.load(host: self.layoutHost, screens: self.clientScreens)
-            for i in self.clientScreens.indices { self.clientScreens[i].show = saved[self.clientScreens[i].id] }
-            let vd = VirtualDisplayRequest.forScreen(used.first, enabled: prefs.singleScreenVirtual)
-            let req = prefs.request(hevcDecode: VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC), virtualDisplay: vd, screens: self.clientScreens,
+            for i in self.clientScreens.indices { let choice = saved[self.clientScreens[i].id]; self.clientScreens[i].show = choice == ScreenSource.virtualWire ? nil : choice }
+            let req = prefs.request(hevcDecode: VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC), screens: self.clientScreens,
                                     dockGesture: DockGesture.supported ? osBuild : nil)
             p.send(req.wireMessage())
             self.sentRequest = req; self.hostLive = false; self.answeredRevision = 0
@@ -1345,9 +1317,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let codec = eff.audio.flatMap(AudioCodec.init(rawValue:)).flatMap { AudioCodec.supported.contains($0) ? $0 : nil }
                 if codec == nil { self.audioPlayer?.stop(); self.audioPlayer = nil }
                 if let r = eff.revision, r > 0, let sent = self.sentRequest, r == sent.revision {
-                    // A virtual-display toggle still needs a reconnect even after live knobs applied.
-                    let topologyChanged = (sent.virtualDisplay?.enabled ?? false) != StreamQualityPreferences.load().singleScreenVirtual
-                    self.settings.setApplyNote(topologyChanged ? nil : "실시간 적용됨")
+                    self.settings.setApplyNote("실시간 적용됨")
                 }
                 self.hostTiming = eff.timing; self.hostCursor = eff.cursor; self.hostDockGesture = eff.dockGesture
                 self.refreshCursor(); self.updateSystemInput()
@@ -1448,13 +1418,11 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         liveWork = nil
         guard inSession, let p = outbound, p.ready, let sent = sentRequest else { return }
         let prefs = StreamQualityPreferences.load()
-        // The virtual-display choice changes screen topology and still applies on the next connection.
-        let topologyChanged = (sent.virtualDisplay?.enabled ?? false) != prefs.singleScreenVirtual
         let next = sent.withLiveSettings(prefs)
-        guard QualityRequest.liveChange(from: sent, to: next) != .none else { settings.setApplyNote(topologyChanged ? nil : "적용됨"); return }
+        guard QualityRequest.liveChange(from: sent, to: next) != .none else { settings.setApplyNote("적용됨"); return }
         guard hostLive else { settings.setApplyNote(nil); return }
         p.send(next.wireMessage()); sentRequest = next
-        settings.setApplyNote(topologyChanged ? nil : "적용 중")
+        settings.setApplyNote("적용 중")
     }
     var forwardingKeys: Bool {
         guard outbound?.ready == true else { return false }

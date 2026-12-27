@@ -167,22 +167,40 @@ final class DisplayModeLease {
         width == pixelWidth / scale && height == pixelHeight / scale
     }
 
+    // Compare the workspace in points, not the panel's backing pixels. A different
+    // scale is preferable to a large change in window size or aspect ratio.
+    static func distance(width: Int, height: Int, scale: Int, requestedWidth: Int, requestedHeight: Int, requestedScale: Int) -> Double {
+        let x = log(Double(width) * Double(requestedScale) / Double(requestedWidth))
+        let y = log(Double(height) * Double(requestedScale) / Double(requestedHeight))
+        return abs(x - y) + abs(x) + abs(y) + (scale == requestedScale ? 0 : 0.05)
+    }
+
     static func acquire(_ id: CGDirectDisplayID, width: Int, height: Int, scale: Int) -> DisplayModeLease? {
         func fits(_ mode: CGDisplayMode) -> Bool {
             matches(width: mode.width, height: mode.height, pixelWidth: mode.pixelWidth,
                     pixelHeight: mode.pixelHeight, requestedWidth: width, requestedHeight: height, scale: scale)
         }
-        guard let original = CGDisplayCopyDisplayMode(id) else { return nil }
+        guard width > 0, height > 0, scale == 1 || scale == 2,
+              let original = CGDisplayCopyDisplayMode(id) else { return nil }
         if fits(original) { return DisplayModeLease() }
         let options = [kCGDisplayShowDuplicateLowResolutionModes: true] as CFDictionary
         guard let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue(),
               let modes = CGDisplayCopyAllDisplayModes(id, options) as? [CGDisplayMode] else { return nil }
-        let candidates = modes.filter {
-            fits($0) && $0.isUsableForDesktopGUI() && $0.ioFlags & UInt32(kDisplayModeSafeFlag) != 0
+        func rank(_ mode: CGDisplayMode) -> (Double, Double) {
+            let score = distance(width: mode.width, height: mode.height, scale: mode.pixelWidth / mode.width,
+                                 requestedWidth: width, requestedHeight: height, requestedScale: scale)
+            return (score, abs(mode.refreshRate - original.refreshRate))
         }
-        guard let target = candidates.min(by: {
-            abs($0.refreshRate - original.refreshRate) < abs($1.refreshRate - original.refreshRate)
-        }) else { return nil }
+        let candidates = modes.filter {
+            $0.width > 0 && $0.height > 0 && $0.isUsableForDesktopGUI() && $0.ioFlags & UInt32(kDisplayModeSafeFlag) != 0
+        }
+        guard let target = candidates.min(by: { rank($0) < rank($1) }), rank(target) < rank(original) else {
+            return DisplayModeLease()
+        }
+        func selected(_ mode: CGDisplayMode) -> Bool {
+            mode.width == target.width && mode.height == target.height &&
+            mode.pixelWidth == target.pixelWidth && mode.pixelHeight == target.pixelHeight
+        }
 
         func sameDisplay() -> Bool {
             CGDisplayIsOnline(id) != 0 && CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() == uuid
@@ -198,12 +216,12 @@ final class DisplayModeLease {
         guard sameDisplay() else { return nil }
         let changed = apply(target, to: id)
         guard sameDisplay() else { return nil }
-        guard changed, let applied = CGDisplayCopyDisplayMode(id), fits(applied) else {
+        guard changed, let applied = CGDisplayCopyDisplayMode(id), selected(applied) else {
             restoreOriginal()
             return nil
         }
         return DisplayModeLease {
-            guard sameDisplay(), let current = CGDisplayCopyDisplayMode(id), fits(current),
+            guard sameDisplay(), let current = CGDisplayCopyDisplayMode(id), selected(current),
                   current.ioDisplayModeID == applied.ioDisplayModeID,
                   current.refreshRate == applied.refreshRate else { return }
             restoreOriginal()
