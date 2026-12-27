@@ -583,6 +583,27 @@ func gestureFixture(_ subtype: Int64, phase: Int64, scalar: Double) -> CGEvent {
     return event
 }
 func gestureTests(injector: InputInjector) throws {
+    final class FocusedWindow: NSWindow { override var isKeyWindow: Bool { true } }
+    _ = NSApplication.shared
+    let window = FocusedWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 240), styleMask: .borderless, backing: .buffered, defer: true)
+    let viewer = Viewer(frame: window.contentView!.bounds)
+    viewer.videoSize = viewer.bounds.size
+    window.contentView = viewer
+    precondition(window.makeFirstResponder(viewer))
+    let defaults = UserDefaults.standard, domain = UserDefaults.argumentDomain
+    let previous = defaults.volatileDomain(forName: domain)
+    defer { defaults.setVolatileDomain(previous, forName: domain) }
+    defaults.setVolatileDomain([ShortcutAction.gesturesKey: false], forName: domain)
+    var sent = [InputMessage]()
+    viewer.sendInput = { sent.append($0) }
+    for scale in [0.25, -0.25] {
+        viewer.magnify(with: NSEvent(cgEvent: gestureFixture(8, phase: 2, scalar: scale))!)
+    }
+    let swipe = gestureFixture(16, phase: 0, scalar: 0)
+    swipe.setIntegerValueField(CGEventField(rawValue: 115)!, value: 4)
+    viewer.swipe(with: NSEvent(cgEvent: swipe)!)
+    precondition(sent.map(\.kind) == [.gesture, .gesture], "pinch in and out must pass while swipes stay local")
+    print("PASS viewer forwards both pinch directions with swipe forwarding off")
     let build = osBuild!
     let viewRect = NSRect(x: 10, y: 20, width: 200, height: 100), hostRect = CGRect(x: 0, y: 0, width: 1441, height: 901)
     let pinch = Viewer.gestureMessage(NSEvent(cgEvent: gestureFixture(8, phase: 2, scalar: 0.25))!, point: NSPoint(x: 110, y: 70), rect: viewRect)!
@@ -693,7 +714,7 @@ func uiModelTests() {
     precondition(ShortcutAction.gestureWarning(defaults).contains("⌃⌥K"))
     defaults.set(false, forKey: ShortcutAction.gesturesKey)
     precondition(!ShortcutAction.sendsGestures(defaults) && !ShortcutAction.sendsSystem(defaults))
-    print("PASS trackpad forwarding defaults off, persists separately from system shortcuts and shows the current full-screen shortcut")
+    print("PASS swipe forwarding defaults off, persists separately from system shortcuts and shows the current full-screen shortcut")
     precondition(Permission.all.map(\.verifiable) == [true, true, true])
     print("PASS all three permissions report usable/not usable and count toward the missing-permission line")
 }
