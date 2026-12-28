@@ -933,6 +933,11 @@ func multiScreenTests() throws {
     }
     require(score(1512, 982, 2) == 0 && score(1440, 900, 2) < score(1440, 900, 1), "exact and Retina preference")
     require(score(1440, 900, 2) < score(1920, 1080, 2) && score(1440, 900, 2) < score(2560, 1440, 1), "nearest workspace for 3024x1964")
+    func externalScore(_ w: Int, _ h: Int, _ scale: Int) -> Double {
+        DisplayModeLease.distance(width: w, height: h, scale: scale, requestedWidth: 2560, requestedHeight: 1440, requestedScale: 1)
+    }
+    require(externalScore(2560, 1440, 1) < externalScore(1920, 1080, 2) &&
+            externalScore(1920, 1080, 2) < externalScore(1920, 1080, 1), "QHD prefers native, then downsampled 4K over upscaled HD")
     let stale = [cs(0, main: true, x: 0, show: "virtual")]
     require(mapScreens(client: stale, host: [A]).sources[0] == .physical("A"), "virtual off overrides saved virtual")
     print("PASS nearest physical workspace and virtual off overrides saved virtual")

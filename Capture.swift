@@ -175,7 +175,11 @@ final class DisplayModeLease {
     static func distance(width: Int, height: Int, scale: Int, requestedWidth: Int, requestedHeight: Int, requestedScale: Int) -> Double {
         let x = log(Double(width) * Double(requestedScale) / Double(requestedWidth))
         let y = log(Double(height) * Double(requestedScale) / Double(requestedHeight))
-        return abs(x - y) + abs(x) + abs(y) + (scale == requestedScale ? 0 : 0.05)
+        // For a smaller workspace, prefer a Retina backing that can supply the
+        // requested pixels over upscaling a low-resolution capture.
+        let undersized = width * scale < requestedWidth || height * scale < requestedHeight
+        let penalty = (undersized ? 0.10 : 0) + (scale == requestedScale ? 0 : 0.05)
+        return abs(x - y) + abs(x) + abs(y) + penalty
     }
 
     static func acquire(_ id: CGDirectDisplayID, width: Int, height: Int, scale: Int) -> DisplayModeLease? {

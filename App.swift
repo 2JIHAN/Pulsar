@@ -1314,10 +1314,13 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.hostTiming = false; self.hostCursor = false; self.hostDockGesture = false; self.remoteCursor.reset()
             let prefs = StreamQualityPreferences.load()
             // A redial keeps the screens the session windows were built for.
-            // The chosen screen goes first: ClientScreen.list makes the first entry the main one.
-            let active = self.window.screen ?? NSScreen.main ?? NSScreen.screens.first
-            let used = prefs.activeScreenOnly ? [active].compactMap { $0 } : NSScreen.screens
-            if !self.inSession { self.clientScreens = ClientScreen.list(used); self.layoutHost = self.peerName }
+            if !self.inSession {
+                let screens = NSScreen.screens
+                let active = self.window.screen ?? NSScreen.main ?? screens.first
+                let used = prefs.activeScreenOnly ? [active].compactMap { $0 } : screens
+                self.clientScreens = ClientScreen.list(used, preferred: active)
+                self.layoutHost = self.peerName
+            }
             let saved = ScreenLayoutMemory.load(host: self.layoutHost, screens: self.clientScreens)
             for i in self.clientScreens.indices { let choice = saved[self.clientScreens[i].id]; self.clientScreens[i].show = choice == ScreenSource.virtualWire ? nil : choice }
             let req = prefs.request(hevcDecode: VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC), screens: self.clientScreens,

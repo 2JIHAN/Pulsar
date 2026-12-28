@@ -924,10 +924,17 @@ struct ClientScreen: Codable, Equatable {
             && list.map(\.id).sorted() == Array(0..<list.count) && list.filter(\.isMain).count == 1
     }
     // NSScreen.screens[0] holds the menu bar, like the host's CGMainDisplayID.
-    static func list(_ screens: [NSScreen]) -> [ClientScreen] {
-        screens.prefix(maxScreenStreams).enumerated().map { i, s in
+    static func list(_ screens: [NSScreen], preferred: NSScreen?) -> [ClientScreen] {
+        // The first stream sets a shared host display's mode. Keep the menu-bar
+        // screen marked as main for layout memory and separate host displays.
+        var ordered = screens
+        if let preferred, let index = ordered.firstIndex(of: preferred), index > 0 {
+            ordered.remove(at: index)
+            ordered.insert(preferred, at: 0)
+        }
+        return ordered.prefix(maxScreenStreams).enumerated().map { i, s in
             let scale = s.backingScaleFactor >= 2 ? 2 : 1, f = s.frame
-            return ClientScreen(id: i, isMain: i == 0, x: f.minX, y: f.minY, width: f.width, height: f.height,
+            return ClientScreen(id: i, isMain: s == screens.first, x: f.minX, y: f.minY, width: f.width, height: f.height,
                                 pixelWidth: Int((f.width * CGFloat(scale)).rounded()), pixelHeight: Int((f.height * CGFloat(scale)).rounded()), scale: scale)
         }
     }
