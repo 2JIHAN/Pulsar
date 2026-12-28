@@ -1201,6 +1201,10 @@ func latencyTests() throws {
         require(jitter.target == 10_000_000, "ACK delay without backpressure preserves quality at \(fps)fps")
         _ = jitter.update(skipped: 3, sendMs: nil, rttMs: nil, frameMs: 1000 / Double(fps), deliveryMs: 200)
         require(jitter.target == 7_000_000, "sustained delay plus backpressure reduces bitrate at \(fps)fps")
+        for _ in 0..<6 {
+            _ = jitter.update(skipped: 0, sendMs: nil, rttMs: nil, frameMs: 1000 / Double(fps), deliveryMs: 200)
+        }
+        require(jitter.target == 7_000_000, "ongoing delay must not count toward recovery")
         for _ in 0..<30 {
             _ = jitter.update(skipped: 60, sendMs: nil, rttMs: nil, frameMs: 1000 / Double(fps), deliveryMs: 0)
         }
@@ -1572,6 +1576,9 @@ func videoFlowTests() {
     let m = c.metrics(queued: 0, headBytes: nil, now: 250 * ms)
     precondition(m.minimumRttMs == 40 && m.congestionMs == 100 && !m.ledgerFull && m.outstandingFrames == 0)
     c.register(10, now: 300 * ms)
+    precondition(c.metrics(queued: 2, headBytes: nil, now: 590 * ms).pressureMs == 0)
+    precondition(c.metrics(queued: 0, headBytes: nil, now: 955 * ms).pressureMs == 0)
+    precondition(c.metrics(queued: 2, headBytes: nil, now: 955 * ms).pressureMs == 615)
     precondition(c.metrics(queued: 0, headBytes: nil, now: 2000 * ms).congestionMs == 1660)
 
     // Stall: unacknowledged for 10 s from the later of the send and the last progress.

@@ -41,6 +41,9 @@ struct BitrateController {
         if congested {
             calm = 0
             if !held { target = max(floor, Int(Double(target) * 0.7)); hold = 2 }
+        } else if let deliveryMs, deliveryMs > 3 * frameMs {
+            // Delay alone cannot justify a cut, but it is not evidence of recovery.
+            calm = 0
         } else {
             calm += 1
             if calm >= 5 { target = min(ceiling, target + max(250_000, ceiling / 20)) }

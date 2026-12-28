@@ -264,7 +264,7 @@ struct VideoDeliveryMetrics: Equatable {
     // last second and how far the oldest unacknowledged frame is past that minimum. 200 ms of pure
     // propagation alone reads 0 here, so the bitrate controller does not cut for distance.
     var congestionMs: Double
-    // Lower median of ACK excess over the last second; isolated late ACKs do not drive adaptation.
+    // Median ACK excess, raised for a queued send blocked beyond the jitter allowance.
     var pressureMs: Double
     var minimumRttMs: Double?
     var ledgerFull: Bool
@@ -362,8 +362,15 @@ struct VideoSendWindow {
         return now - min(now, max(lastProgress, first.at)) >= Self.stallNs
     }
     func metrics(queued: Int, headBytes: Int?, now: UInt64 = TimedPing.now()) -> VideoDeliveryMetrics {
-        VideoDeliveryMetrics(outstandingFrames: ledger.count, outstandingBytes: outstandingBytes, queuedFrames: queued,
-                             congestionMs: Double(congestionNs(now: now)) / 1_000_000, pressureMs: Double(pressureNs(now: now)) / 1_000_000, minimumRttMs: minimumRttNs.map { Double($0) / 1_000_000 },
+        // Earlier fast ACKs can hide a blocked send until the one-second sample window expires.
+        var pressure = pressureNs(now: now)
+        if queued > 0, let first = ledger.first {
+            let age = now - min(now, first.at)
+            let pending = age - min(age, rttNs)
+            if pending > UInt64(Self.jitterSlackSeconds * 1e9) { pressure = max(pressure, pending) }
+        }
+        return VideoDeliveryMetrics(outstandingFrames: ledger.count, outstandingBytes: outstandingBytes, queuedFrames: queued,
+                             congestionMs: Double(congestionNs(now: now)) / 1_000_000, pressureMs: Double(pressure) / 1_000_000, minimumRttMs: minimumRttNs.map { Double($0) / 1_000_000 },
                              ledgerFull: headBytes.map { !canSend($0) } ?? (ledger.count >= frameBudget || outstandingBytes >= byteBudget))
     }
 }
