@@ -678,12 +678,12 @@ final class InputInjector {
     func apply(_ m: InputMessage) {
         guard m.valid else { return }
         if m.kind == .release { release(); return }
-        // Keys carry no point, but the shared guard below needs a valid rect. Pointer events need their own screen.
+        // Keyboard events can arrive before the first display bounds are available.
         let isKey = m.kind == .keyDown || m.kind == .keyUp || m.kind == .flags
-        let rect = rects[m.screen ?? 0] ?? (isKey ? rects.values.first : nil) ?? .zero
+        let rect = rects[m.screen ?? 0] ?? .zero
         // Gesture streams left open by a disconnect are not ended synthetically.
         if m.kind == .gesture { post(gestureEvent(m, hostBuild: osBuild, rect: rect)); return }
-        guard let point = normalizedPoint(x: m.x, y: m.y, rect: rect) else { return }
+        guard let point = isKey ? CGPoint.zero : normalizedPoint(x: m.x, y: m.y, rect: rect) else { return }
         let flags = CGEventFlags(rawValue: m.flags & 0x00ff0000)
         var event: CGEvent?
         switch m.kind {

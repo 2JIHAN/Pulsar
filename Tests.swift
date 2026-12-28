@@ -1008,6 +1008,14 @@ func multiScreenTests() throws {
     print("PASS screens and ScreenMap JSON roundtrip (3 screens \(reqWire.count) bytes, 2 screens fit 0.8's 512), \(badScreenLists.count + 1) bad screen lists and \(badMaps.count) bad ScreenMaps rejected, ScreenSwitch/keyframe/input screen bounds")
 
     let injector = InputInjector()
+    var firstEvents = [CGEventType]()
+    injector.postEvent = { firstEvents.append($0.type) }
+    injector.apply(InputMessage(kind: .keyDown, code: 0))
+    injector.apply(InputMessage(kind: .keyUp, code: 0))
+    injector.apply(InputMessage(kind: .flags, code: 55))
+    injector.apply(InputMessage(kind: .down, code: 0))
+    require(firstEvents == [.keyDown, .keyUp, .flagsChanged] && injector.buttons.isEmpty, "keys before display bounds, no blind click")
+    print("PASS initial keyboard input without display bounds, pointer still blocked")
     injector.rects = [0: CGRect(x: 0, y: 0, width: 2561, height: 1441), 1: CGRect(x: 2560, y: 0, width: 2561, height: 1441), 2: CGRect(x: -1512, y: 100, width: 1513, height: 983)]
     var posted = [CGEvent](); injector.postEvent = { posted.append($0) }
     injector.apply(InputMessage(kind: .move, x: 0.5, y: 0.5, screen: 1))

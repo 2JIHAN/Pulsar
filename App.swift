@@ -444,13 +444,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         // Hiding and showing Pulsar (edge return, Dock click) resets full screen to an auto-hiding menu bar.
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.restoreScreenFocus()
             self?.nextFullScreenTransition(); self?.hideMenuBarInFullScreen()
         }
         // A local monitor sees key events before menus and also the keyUp of Command combinations,
         // which AppKit never delivers to the view, so remote keys are not left held down.
         // Session shortcuts are matched first and stay on this Mac, along with their keyUp.
         NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged]) { [weak self] e in
-            guard let self, self.isSessionWindow(e.window) else { return e }
+            // During a Space change AppKit can deliver keys without a window number.
+            guard let self, self.isSessionWindow(e.window ?? (NSApp.isActive ? NSApp.keyWindow : nil)) else { return e }
             if self.presentation == .screens {
                 self.advanceEdge(nil, point: .zero, now: e.timestamp)
                 if e.type == .keyDown { self.heldEdgeKeys.insert(e.keyCode) }
@@ -740,6 +742,15 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         requestKeyframes()
         updateSystemInput()
     }
+    // A Space transition can finish without a key window. Never take focus from a dialog.
+    func restoreScreenFocus() {
+        guard inSession, presentation == .screens, NSApp.isActive, NSApp.modalWindow == nil,
+              let screen = remoteScreen(at: NSEvent.mouseLocation) ?? remoteScreens.first,
+              screen.window.isVisible, screen.window.attachedSheet == nil,
+              NSApp.keyWindow == nil || NSApp.keyWindow === screen.window else { return }
+        if !screen.window.isKeyWindow { screen.window.makeKeyAndOrderFront(nil) }
+        if screen.window.firstResponder !== screen.viewer { screen.window.makeFirstResponder(screen.viewer) }
+    }
     func presentWindow() {
         presentation = .window; localPortal = nil; edgePressure = nil
         hideScreens()
@@ -786,6 +797,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func windowDidEnterFullScreen(_ notification: Notification) {
         guard let w = notification.object as? NSWindow, remoteScreens.contains(where: { $0.window === w }) else { return }
         if w === fullScreenTransition { fullScreenTransition = nil }
+        restoreScreenFocus()
         hideMenuBarInFullScreen(); refreshVideoLayout(notification); nextFullScreenTransition()
     }
     func windowDidExitFullScreen(_ notification: Notification) {
