@@ -201,13 +201,6 @@ final class DisplayModeLease {
         let candidates = modes.filter {
             $0.width > 0 && $0.height > 0 && $0.isUsableForDesktopGUI() && $0.ioFlags & UInt32(kDisplayModeSafeFlag) != 0
         }
-        guard let target = candidates.min(by: { rank($0) < rank($1) }), rank(target) < rank(original) else {
-            return DisplayModeLease()
-        }
-        func selected(_ mode: CGDisplayMode) -> Bool {
-            mode.width == target.width && mode.height == target.height &&
-            mode.pixelWidth == target.pixelWidth && mode.pixelHeight == target.pixelHeight
-        }
 
         func sameDisplay() -> Bool {
             CGDisplayIsOnline(id) != 0 && CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() == uuid
@@ -221,18 +214,69 @@ final class DisplayModeLease {
             _ = apply(mode ?? original, to: id)
         }
         guard sameDisplay() else { return nil }
-        let changed = apply(target, to: id)
-        guard sameDisplay() else { return nil }
-        guard changed, let applied = CGDisplayCopyDisplayMode(id), selected(applied) else {
+        let w = width / scale, h = height / scale
+        let exactWorkspace = { (m: CGDisplayMode) in m.width == w && m.height == h }
+        let target = candidates.min(by: { rank($0) < rank($1) })
+        var applied: CGDisplayMode?
+        // A scaled 4K viewer sends 5120x2880 at 2x. Its desktop is 2560x1440,
+        // even if the physical host can supply that workspace only at 1x.
+        if width % scale == 0, height % scale == 0, !exactWorkspace(original),
+           !candidates.contains(where: exactWorkspace),
+           applyAdditionalMode(id, width: w, height: h) {
+            guard sameDisplay() else { return nil }
+            guard let mode = CGDisplayCopyDisplayMode(id), exactWorkspace(mode) else {
+                restoreOriginal()
+                return nil
+            }
+            applied = mode
+        } else {
+            guard let target, rank(target) < rank(original) else { return DisplayModeLease() }
+            guard sameDisplay() else { return nil }
+            let changed = apply(target, to: id)
+            guard sameDisplay() else { return nil }
+            if changed, let mode = CGDisplayCopyDisplayMode(id), mode.width == target.width,
+               mode.height == target.height, mode.pixelWidth == target.pixelWidth,
+               mode.pixelHeight == target.pixelHeight { applied = mode }
+        }
+        guard let applied else {
             restoreOriginal()
             return nil
         }
         return DisplayModeLease {
-            guard sameDisplay(), let current = CGDisplayCopyDisplayMode(id), selected(current),
+            guard sameDisplay(), let current = CGDisplayCopyDisplayMode(id), current.width == applied.width,
+                  current.height == applied.height, current.pixelWidth == applied.pixelWidth,
+                  current.pixelHeight == applied.pixelHeight,
                   current.ioDisplayModeID == applied.ioDisplayModeID,
                   current.refreshRate == applied.refreshRate else { return }
             restoreOriginal()
         }
+    }
+
+    // CoreGraphics omits some safe 1x modes. Only use the known 212-byte
+    // description layout; an unavailable symbol or unknown layout falls back.
+    private static func applyAdditionalMode(_ id: CGDirectDisplayID, width: Int, height: Int) -> Bool {
+        let handle = UnsafeMutableRawPointer(bitPattern: -2)
+        guard let countFn = dlsym(handle, "CGSGetNumberOfDisplayModes"),
+              let readFn = dlsym(handle, "CGSGetDisplayModeDescriptionOfLength"),
+              let setFn = dlsym(handle, "CGSConfigureDisplayMode") else { return false }
+        let count = unsafeBitCast(countFn, to: (@convention(c) (UInt32, UnsafeMutablePointer<Int32>) -> Int32).self)
+        let read = unsafeBitCast(readFn, to: (@convention(c) (UInt32, Int32, UnsafeMutableRawPointer, Int32) -> Int32).self)
+        let set = unsafeBitCast(setFn, to: (@convention(c) (CGDisplayConfigRef, UInt32, Int32) -> Int32).self)
+        var n: Int32 = 0
+        guard count(id, &n) == 0, (1...4096).contains(n) else { return false }
+        for i in 0..<n {
+            var m = [UInt32](repeating: 0, count: 53)
+            guard m.withUnsafeMutableBytes({ read(id, i, $0.baseAddress!, 212) }) == 0,
+                  m[46] == 212, m[0] == i, m[49] == i, m[1] == 1,
+                  m[48] & UInt32(kDisplayModeSafeFlag | kDisplayModeValidFlag) == UInt32(kDisplayModeSafeFlag | kDisplayModeValidFlag),
+                  m[2] == width, m[3] == height, m[50] == width, m[51] == height,
+                  Float(bitPattern: m[52]) == 1, m[9] >= 30 else { continue }
+            var config: CGDisplayConfigRef?
+            guard CGBeginDisplayConfiguration(&config) == .success, let config else { return false }
+            guard set(config, id, i) == 0 else { CGCancelDisplayConfiguration(config); return false }
+            return CGCompleteDisplayConfiguration(config, .forSession) == .success
+        }
+        return false
     }
 
     private static func apply(_ mode: CGDisplayMode, to id: CGDirectDisplayID) -> Bool {

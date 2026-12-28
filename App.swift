@@ -1209,6 +1209,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             do {
                 let actual = try await capture.start(request: request, targetDisplayID: target, bitrateCeilingBps: ceiling, bitrateFloorBps: floor, clientScale: size?.2)
                 guard alive() else { self.discard(capture, of: s); return }
+                if let size, let mode = CGDisplayCopyDisplayMode(capture.displayID) {
+                    StreamPerformanceLog.shared.record(["side": "display", "stream": screen,
+                        "viewerPixels": [size.0, size.1], "viewerScale": size.2,
+                        "workspace": [mode.width, mode.height],
+                        "encoded": [capture.outputSize.width, capture.outputSize.height]])
+                }
                 // A bitrate change that arrived while this capture was starting.
                 if let cur = self.streamRequest, cur.bitrate != request?.bitrate || cur.adaptive != request?.adaptive { self.applyBitrate(capture, cur) }
                 if request != nil { let q = self.decorated(actual); self.lastEffective = q; p.send(q.wireMessage()) }
