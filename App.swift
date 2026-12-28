@@ -1063,6 +1063,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
     func awaitQuality(for p: Peer) {
+        // Otherwise the host's own idle window receives the first remote keys and beeps.
+        if p.kind == .owner, !inSession, outbound == nil, NSApp.isActive, window.isKeyWindow,
+           window.attachedSheet == nil, NSApp.modalWindow == nil, content.current != 2,
+           !(window.firstResponder is NSTextView) {
+            NSApp.hide(nil)
+        }
         qualityWait?.cancel(); qualityWait = nil
         awaitedPeer = p
         statusText = (p.greet ? "Tailscale로 연결됨." : "암호화 연결됨.") + " 화면 품질 확인 중…"
