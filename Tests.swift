@@ -1727,12 +1727,14 @@ extension TailnetHostTest {
         func frame(_ kib: Int) -> Data {
             Data([4, 1, 0, 1, 7, 0, 1, 8]) + withUnsafeBytes(of: UInt32(kib * 1024).bigEndian) { Data($0) } + Data(repeating: 7, count: kib * 1024)
         }
-        let frames = [frame(4), frame(768), frame(256), frame(1)]
+        let frames = [frame(4), frame(768), frame(256), frame(1)] + Array(repeating: frame(1), count: 20)
+        var held: (() -> Void)?
         var sent = 0, received = 0, audio = 0, input = 0
         let sound = AudioPacket(epoch: 1, sequence: 0, timestamp: 1, payload: Data([1])).wireMessage()
         v.onVideo = { frame, retire in
             precondition(received < frames.count && frame.message == frames[received])
-            received += 1; retire()
+            received += 1
+            if received == 5 { held = retire } else { retire() }
         }
         v.onPacket = { data in precondition(data == sound); audio += 1 }
         host.onPacket = { _, data in precondition(data == Data([2, 99])); input += 1 }
@@ -1749,8 +1751,15 @@ extension TailnetHostTest {
                 h.frame(frames[3]) { sent += 1 }; advance(2); return
             }
             if stage == 2, sent == 4, received == 4, input == 1, audio == 1, h.videoMetrics?.outstandingFrames == 0 {
-                precondition(h.lane?.available == false && v.lane?.available == false)
-                print("PASS owner UDP, oversized TCP reference, mid-frame fallback, ordered ACKs, input and audio")
+                if h.lane?.active == true && v.lane?.active == true {
+                    for frame in frames.dropFirst(4) { h.frame(frame) { sent += 1 } }
+                    advance(3); return
+                }
+            }
+            if stage == 3, sent == frames.count, received == frames.count, h.videoMetrics?.outstandingFrames == 0 {
+                precondition(held != nil && h.lane?.active == true)
+                held?(); held = nil
+                print("PASS owner UDP, oversized TCP reference, mid-frame fallback, automatic retry, held renderer, input and audio")
                 v.onVideo = nil; self.testClipboard(); return
             }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) { advance(stage, tries + 1) }
