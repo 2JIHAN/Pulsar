@@ -386,6 +386,10 @@ struct VideoReceiveLedger {
     private(set) var received: UInt64 = 0
     private(set) var consumed: UInt64 = 0
     private var done = Set<UInt64>()
+    mutating func skip(through n: UInt64) {
+        guard n > received else { return }
+        received = n; consumed = n; done.removeAll()
+    }
     mutating func receive() -> UInt64 { received += 1; return received }
     // Repeated or unknown ordinals are ignored. False when too many frames finished behind one still held.
     mutating func complete(_ ordinal: UInt64) -> Bool {
@@ -464,10 +468,52 @@ final class Peer {
     var nextVideoID: UInt64 { inbound.received + 1 }
     var sentVideoCount: UInt64 { window?.sent ?? 0 }
     var videoBudgetBps: Int { window?.bitrateBps ?? 0 }
+    private(set) var udp: UDPSession?
+    var udpActive: Bool { udp?.active == true }
+    var authorizeUDP: ((@escaping (Bool) -> Void) -> Void)?
+    var onRefreshVideo: (() -> Void)?
+    private var needsSync = Set<UInt8>()
+    func openUDPSession(allowLoopback: Bool = false) {
+        guard udp == nil, lane == nil, ready, !closed, greet, sentVideoCount == 0, nextVideoID == 1,
+              kind == .owner ? videoAck == true : videoAcknowledgementsEnabled else { return }
+        guard let session = UDPSession(peer: self, allowLoopback: allowLoopback) else { close(); return }
+        udp = session; session.begin()
+    }
+    private func negotiateUDP(_ data: Data) {
+        if let udp { udp.accept(data); return }
+        guard kind == .guest, greet, data.count == 19, let authorizeUDP else { close(); return }
+        self.authorizeUDP = nil
+        authorizeUDP { [weak self] ok in
+            guard let self, !self.closed else { return }
+            guard ok else { self.close(); return }
+            self.enableVideoAcknowledgements(true)
+            self.openUDPSession()
+            self.udp?.accept(data)
+        }
+    }
+    func receiveUDPControl(_ packet: Data) {
+        guard udpActive, !closed, let type = packet.first, ![4, 8, VideoLane.type, UDPSession.offer, FrameAck.messageType].contains(type) else { close(); return }
+        packetStart = TimedPing.now()
+        onPacket?(packet)
+    }
+    func noteConsumed(_ n: UInt64) {
+        if n <= sentVideoCount { consumedVideoCount = max(n, consumedVideoCount) }
+    }
+    func skipVideo(through n: UInt64) { inbound.skip(through: n) }
+    func refreshVideo() {
+        needsSync = Set((0..<maxScreenStreams).map { UInt8($0) })
+        let pending = queued; queued.removeAll()
+        onRefreshVideo?()
+        for frame in pending { frame.sent() }
+        StreamPerformanceLog.shared.record(["side":"udpSession", "event":"refresh"])
+    }
+    func sendLatestMove(_ data: Data) {
+        if let udp { udp.submit(data, latest: true) } else { send(data) }
+    }
     private var bulkInFlight = false
     private var writingUDP = false
     func openVideoLane(allowLoopback: Bool = false) {
-        guard lane == nil, ready, !closed, greet,
+        guard udp == nil, lane == nil, ready, !closed, greet,
               kind == .owner ? videoAck == true : videoAcknowledgementsEnabled else { return }
         lane = VideoLane(peer: self, allowLoopback: allowLoopback)
     }
@@ -493,7 +539,7 @@ final class Peer {
         DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in if let self = self, !self.ready { self.close() } }
     }
     private func handle(_ state: NWConnection.State) {
-        guard !closed else { return }
+        guard !closed, udp?.paired != true else { return }
         switch state {
         case .ready where greet:
             connected = true
@@ -546,12 +592,14 @@ final class Peer {
     }
     private func publish(_ batch: [Inbound], got: Bool, fault: Bool, complete: Bool, error: NWError?) {
         guard !closed else { return }
+        if udp?.paired == true { return }
         if got { lastReceive = Date() }
         for item in batch {
             guard !closed else { return }
             packetStart = item.start
             if item.hello { ready = true; onReady?() }
             else { deliver(item) }
+            if udp?.paired == true { return }
         }
         guard !closed else { return }
         if fault { close() } else if complete || error != nil { if let error { failure = error }; close() } else { receive() }
@@ -568,6 +616,7 @@ final class Peer {
     }
     private func deliver(_ item: Inbound, datagram: Bool = false) {
         let packet = item.packet
+        if packet.first == UDPSession.offer { negotiateUDP(packet); return }
         if packet.first == VideoLane.type {
             guard let lane else { close(); return }
             lane.handle(packet); return
@@ -605,6 +654,10 @@ final class Peer {
     // cap would close a peer whose uplink is briefly slow.
     private func sendAck() {
         guard videoAcknowledgementsEnabled, ready, !closed, !ackInFlight else { return }
+        if let udp {
+            if inbound.consumed > ackSent { ackSent = inbound.consumed; udp.consumed(ackSent) }
+            return
+        }
         let packet: Data
         if tcpReceived > max(receiptSent, inbound.consumed) {
             receiptSent = tcpReceived; packet = VideoLane.receipt(tcpReceived)
@@ -623,6 +676,7 @@ final class Peer {
     private var audioMailbox = AudioSendMailbox()
     // Host: audio packets go through a one-in-flight, one-latest mailbox (AudioSendMailbox), never pendingControl.
     func sendAudio(_ data: Data) {
+        if let udp { udp.sendAudio(data); return }
         guard ready, !closed, let next = audioMailbox.offer(data) else { return }
         transmitAudio(next)
     }
@@ -637,12 +691,17 @@ final class Peer {
     }
     func send(_ data: Data) {
         guard ready, !closed else { return }
+        if let udp { udp.submit(data); return }
+        sendHandshake(data)
+    }
+    func sendHandshake(_ data: Data) {
+        guard ready, !closed, !udpActive else { return }
         guard pendingControl < 64 else { close(); return }
         pendingControl += 1
         connection.send(content: PacketParser.frame(data), completion: .contentProcessed { [weak self] error in
             DispatchQueue.main.async {
                 guard let self = self else { return }; self.pendingControl -= 1
-                if error != nil { self.close() }
+                if error != nil && !self.udpActive { self.close() }
             }
         })
     }
@@ -673,6 +732,13 @@ final class Peer {
             return
         }
         guard !data.isEmpty, data.count <= PacketParser.limit else { sent(); close(); return }
+        if !needsSync.isEmpty, data.count >= 3 {
+            let stream: UInt8 = data.first == 8 ? data[1] : 0
+            if needsSync.contains(stream) {
+                guard data[data.first == 8 ? 2 : 1] & 1 != 0 else { sent(); return }
+                needsSync.remove(stream)
+            }
+        }
         queued.append((data, valid, sent))
         if queued.count > Self.maxQueuedFrames {
             // Stopped streams (rapid screen switches) may leave stale frames anywhere in the queue.
@@ -685,6 +751,7 @@ final class Peer {
     // Counts a frame only when it is handed to the socket. The send completion releases the encoder
     // slot; only the viewer's ACK frees the window.
     func pumpVideo() {
+        if let udp, !udp.active { return }
         if lane?.waitingForTCP(window?.outstandingFrames ?? 0) == true { return }
         while ready, !closed, !writingUDP, lane?.replaying != true, let head = queued.first {
             if !head.valid() { queued.removeFirst(); head.sent(); continue }
@@ -708,6 +775,15 @@ final class Peer {
             }
             queued.removeFirst()
             window?.register(bytes)
+            if let udp {
+                writingUDP = true
+                udp.video.transmit(head.data, id: sentVideoCount) { [weak self] in
+                    self?.writingUDP = false
+                    head.sent()
+                    self?.pumpVideo()
+                }
+                return
+            }
             bulkInFlight = bulk
             guard let lane, lane.active else { sendVideoTCP(head.data, sent: head.sent); continue }
             if bulk {
@@ -744,6 +820,7 @@ final class Peer {
     func close() {
         guard !closed else { return }; closed = true; ready = false
         clipboard = nil
+        udp?.close(); udp = nil
         lane?.close(); lane = nil
         connection.cancel()
         let pending = queued; queued = []
@@ -811,6 +888,9 @@ struct ViewerSession {
     private var since: Date?
     mutating func start(_ t: DialTarget) { stop(); target = t }
     mutating func stop() { target = nil; generation += 1; attempts = 0; refusals = 0; live = false; since = nil }
+    // TCP hello rules out an account refusal, but a failed UDP upgrade must
+    // still count toward the original reconnect deadline.
+    mutating func greeted() { live = true }
     mutating func connected() { live = true; attempts = 0; refusals = 0; since = nil }
     // `refused`: TCP connected but the host closed before its hello, which is what a whois rejection looks like.
     mutating func closed(failure: NWError?, refused: Bool = false, now: Date = Date()) -> Decision {
@@ -1294,6 +1374,7 @@ struct QualityRequest: Codable, Equatable {
     var revision: UInt32? = nil
     // A distinct key keeps 0.23.0 peers on their original TCP/FrameAck path.
     var udpVideo2: Bool? = nil
+    var udpSession: Bool? = nil
 
     func wireMessage() -> Data {
         let json = (try? JSONEncoder().encode(self)) ?? Data()

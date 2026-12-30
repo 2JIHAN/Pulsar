@@ -557,8 +557,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             for s in self.streams { s.capture.tick(rttMs: rtt, deliveryMs: feedback?.pressureMs, peakDeliveryMs: feedback?.congestionMs) }
             if let feedback {
                 let lane = self.host.active?.lane
-                StreamPerformanceLog.shared.record(["side": "transport", "videoPath": lane?.active == true ? "udp" : "tcp",
-                    "udpPackets": lane?.packets ?? 0, "udpRepairs": lane?.repairs ?? 0, "udpReceivedThrough": lane?.receivedThrough ?? 0,
+                let session = self.host.active?.udp
+                StreamPerformanceLog.shared.record(["side": "transport", "videoPath": session != nil ? (session?.active == true ? "udpOnly" : "handshake") : (lane?.active == true ? "udp" : "tcp"),
+                    "udpPackets": session?.video.packets ?? lane?.packets ?? 0, "udpRepairs": session?.video.repairs ?? lane?.repairs ?? 0, "udpReceivedThrough": session?.video.receivedThrough ?? lane?.receivedThrough ?? 0,
                     "consumedThrough": self.host.active?.consumedVideoCount ?? 0,
                     "sentThrough": self.host.active?.sentVideoCount ?? 0, "outstandingFrames": feedback.outstandingFrames,
                     "outstandingBytes": feedback.outstandingBytes, "queuedFrames": feedback.queuedFrames,
@@ -684,7 +685,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if m.kind == .keyDown, m.code == 9, (m.flags & CGEventFlags.maskCommand.rawValue) != 0 {
             outbound?.clipboard?.flushBeforePaste()
         }
-        if let data = try? JSONEncoder().encode(m) { outbound?.send(Data([2]) + data) }
+        if let data = try? JSONEncoder().encode(m) {
+            let packet = Data([2]) + data
+            if m.kind == .move { outbound?.sendLatestMove(packet) } else { outbound?.send(packet) }
+        }
     }
     func refreshHostState() {
         hostButton.title = hosting ? "공유 중지" : "공유 시작"
@@ -716,7 +720,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard outbound?.ready == true else { return }
             let text = stats.text(fps: frames, mbps: Double(bytes) * 8 / 1_000_000, timing: hostTiming)
             for b in boards { b.live(peer: peerName, metrics: text) }
-            StreamPerformanceLog.shared.record(["side": "viewer", "videoPath": outbound?.lane?.active == true ? "udp" : "tcp",
+            StreamPerformanceLog.shared.record(["side": "viewer", "videoPath": outbound?.udpActive == true ? "udpOnly" : (outbound?.lane?.active == true ? "udp" : "tcp"),
                 "receivedThrough": (outbound?.nextVideoID ?? 1) - 1, "fps": frames, "bytes": bytes, "streams": remoteScreens.count,
                 "rttMs": stats.rttMs ?? NSNull(), "encodeMs": stats.timed > 0 ? stats.encodeSum / Double(stats.timed) : NSNull(),
                 "receiveMs": stats.displayed > 0 ? stats.displaySum / Double(stats.displayed) : NSNull(), "skipped": stats.skipped,
@@ -1232,7 +1236,14 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         stopStreams()
         streamRequest = request
         configureFlow(p, request)
-        if p.kind == .owner, request?.udpVideo2 == true, request?.priority == .speed, request?.screens?.count == 1 {
+        if p.kind == .owner, request?.udpSession == true, request?.ack == true {
+            p.onRefreshVideo = { [weak self, weak p] in
+                guard let self, let p, self.host.active === p else { return }
+                for stream in self.streams { stream.capture.requestKeyframe() }
+            }
+            p.openUDPSession()
+            guard !p.closed else { return }
+        } else if p.kind == .owner, request?.udpVideo2 == true, request?.priority == .speed, request?.screens?.count == 1 {
             p.openVideoLane()
         }
         hostAudio = AudioCodec.choose(request?.audio)
@@ -1410,13 +1421,17 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             for i in self.clientScreens.indices { let choice = saved[self.clientScreens[i].id]; self.clientScreens[i].show = choice == ScreenSource.virtualWire ? nil : choice }
             var req = prefs.request(hevcDecode: VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC), screens: self.clientScreens,
                                     dockGesture: DockGesture.supported ? osBuild : nil)
+            if p.greet, req.ack == true {
+                req.udpSession = true
+                p.authorizeUDP = { [weak self] done in self?.authorize(t.host, done) ?? done(false) }
+            }
             if p.greet, req.priority == .speed, self.clientScreens.count == 1 { req.udpVideo2 = true }
             p.send(req.wireMessage())
             self.sentRequest = req; self.hostLive = false; self.answeredRevision = 0
             // Ready before the host answers: its audio config can arrive ahead of EffectiveQuality. The output
             // engine is only built once a config arrives; a host answering without audio stops it.
             self.audioPlayer?.stop(); self.audioPlayer = req.audio == nil ? nil : AudioPlayer()
-            self.session.connected()
+            if p.greet { self.session.greeted() } else { self.session.connected() }
             self.statusText = (p.greet ? "Tailscale로 연결됨." : "암호화 연결됨.") + " 화면을 클릭해 입력하세요. Command+Option+Escape는 긴급 중지입니다." + (AXIsProcessTrusted() ? "" : " 시스템 단축키와 제스처 전달에는 이 Mac의 기기 제어 및 데이터 접근과 입력 모니터링 권한이 필요합니다.")
             self.enterSession()
             self.updateSystemInput()
@@ -1443,7 +1458,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     p?.acceptClipboardOffer { done in
                         self.authorize(t.host) { [weak p] allowed in
                             done(allowed)
-                            if allowed && eff.udpVideo2 == true && self.sentRequest?.udpVideo2 == true { p?.openVideoLane() }
+                            if allowed && p?.udp == nil && eff.udpVideo2 == true && self.sentRequest?.udpVideo2 == true { p?.openVideoLane() }
                         }
                     }
                 }
@@ -1484,8 +1499,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             p?.close()
         }
+        var waitingForVideo = p.greet
         p.onVideo = { [weak self, weak p] frame, consumed in
-            guard let self else { consumed(); return }
+            guard let self, self.outbound === p, p != nil else { consumed(); return }
+            if waitingForVideo { waitingForVideo = false; self.session.connected() }
             // A 0.8 host streams only its main display, so only this Mac's main screen keeps a window.
             if frame.stream == nil, !self.legacyHost {
                 self.legacyHost = true
@@ -1510,7 +1527,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 consumed()
             }
             if let target {
-                if p?.videoAcknowledgementsEnabled == true { target.enqueue(frame, lowLatency: p?.lane != nil && self.sentRequest?.priority == .speed, completed: finish) }
+                if p?.videoAcknowledgementsEnabled == true { target.enqueue(frame, lowLatency: (p?.udpActive == true || p?.lane != nil) && self.sentRequest?.priority == .speed, completed: finish) }
                 else { finish(target.show(frame)) }
             } else { finish(true) }
         }

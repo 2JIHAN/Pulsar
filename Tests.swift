@@ -120,6 +120,8 @@ func runSelfTests() {
         precondition(result == [maxPayload])
         print("PASS framing split packets, coalesced packets, maximum payload and bad lengths")
         performanceParserTests()
+        testUDPVideo()
+        testUDPControl()
         clipboardTests()
         precondition(InputMessage(kind: .move, x: 0, y: 1).valid)
         precondition(!InputMessage(kind: .move, x: .nan).valid && !InputMessage(kind: .move, x: 1.1).valid)
@@ -669,6 +671,14 @@ func sessionTests(_ code: ConnectionCode) {
     print("PASS viewer session retries non-user closes every \(Int(ViewerSession.retryDelay))s for 2 minutes, stops on wrong code and user stop")
     let tail = DialTarget(tailnet: "100.76.63.21")
     precondition(tail.port == 47700 && tail.secret == nil)
+    s.start(tail)
+    for i in 0..<4 {
+        s.greeted()
+        precondition(s.closed(failure: nil, refused: true, now: t0 + Double(i * 30)) == .retry(attempt: i + 1))
+    }
+    s.greeted()
+    precondition(s.closed(failure: nil, refused: true, now: t0 + 120) == .giveUp)
+    print("PASS UDP negotiation failure retains the reconnect deadline after TCP hello")
     s.start(tail)
     precondition(s.closed(failure: nil, refused: true) == .retry(attempt: 1) && s.closed(failure: nil, refused: true) == .retry(attempt: 2))
     precondition(s.closed(failure: .posix(.ECONNREFUSED)) == .retry(attempt: 3) && s.closed(failure: nil, refused: true) == .retry(attempt: 4))
@@ -1554,7 +1564,7 @@ func videoFlowTests() {
     eff.priority = .quality
     precondition(eff.ack && eff.wireMessage().count <= EffectiveQuality.maxWireBytes && EffectiveQuality.decodeWire(eff.wireMessage()) == eff)
     precondition(EffectiveQuality.legacyDefaults.ack == false && EffectiveQuality.decodeWire(oldEff)?.udpVideo2 == nil)
-    var udp = req; udp.udpVideo2 = true; eff.udpVideo2 = true
+    var udp = req; udp.udpVideo2 = true; udp.udpSession = true; eff.udpVideo2 = true
     precondition(QualityRequest.decodeWire(udp.wireMessage()) == udp && EffectiveQuality.decodeWire(eff.wireMessage()) == eff)
     let token = Data(repeating: 5, count: 16), raw = Data(repeating: 6, count: 3000)
     let assembly = VideoAssembly(bytes: raw.count)
@@ -1744,6 +1754,9 @@ private func clipboardTests() {
 }
 
 extension TailnetHostTest {
+    private func frame(_ kib: Int) -> Data {
+        Data([4, 1, 0, 1, 7, 0, 1, 8]) + withUnsafeBytes(of: UInt32(kib * 1024).bigEndian) { Data($0) } + Data(repeating: 7, count: kib * 1024)
+    }
     func testVideoLane() {
         let h = host.active!, v = viewer!
         h.configureVideoFlow(ack: true, fps: 60, streams: 1, bitrateBps: 8_000_000)
@@ -1751,9 +1764,6 @@ extension TailnetHostTest {
         h.openVideoLane(); v.openVideoLane()
         precondition(h.lane == nil && v.lane == nil, "production path must reject loopback")
         h.openVideoLane(allowLoopback: true); v.openVideoLane(allowLoopback: true)
-        func frame(_ kib: Int) -> Data {
-            Data([4, 1, 0, 1, 7, 0, 1, 8]) + withUnsafeBytes(of: UInt32(kib * 1024).bigEndian) { Data($0) } + Data(repeating: 7, count: kib * 1024)
-        }
         let frames = [frame(4), frame(768), frame(256), frame(1)] + Array(repeating: frame(1), count: 20)
         var held: (() -> Void)?
         var sent = 0, received = 0, audio = 0, input = 0
@@ -1827,8 +1837,75 @@ extension TailnetHostTest {
             precondition(v.clipboard == nil && h.clipboard == nil)
             a.releaseGlobally(); b.releaseGlobally()
             print("PASS clipboard TCP: fresh copies only, UTF-8 to host, TIFF to PNG to viewer, no echo, teardown")
-            print("SELF-TEST PASS"); exit(0)
+            self.testUDPSession()
         }
         v.acceptClipboardOffer(board: a) { $0(true) }
+    }
+    func testUDPSession() {
+        precondition(host.active == nil && host.peers.isEmpty)
+        allow = true
+        let v = client(); viewer = v
+        host.onPacket = nil
+        func begin() {
+            guard v.ready, let h = self.host.active else { return }
+            v.onReady = nil; self.host.onActive = nil
+            precondition(h.kind == .owner && v.kind == .guest && h.greet && v.greet)
+            h.configureVideoFlow(ack: true, fps: 60, streams: 1, bitrateBps: 8_000_000)
+            v.enableVideoAcknowledgements(true)
+            h.openUDPSession(allowLoopback: true); v.openUDPSession(allowLoopback: true)
+            self.checkUDPSession(h, v)
+        }
+        host.onActive = { _ in begin() }
+        v.onReady = begin
+        v.onClose = { self.fail("UDP viewer closed unexpectedly") }
+        v.start()
+    }
+    private func checkUDPSession(_ h: Peer, _ v: Peer) {
+        let frames = [frame(4), frame(768), frame(2), frame(1)]
+        let toHost = [TimedPing.ping(1), TimedPing.ping(2)]
+        let toViewer = [TimedPing.pong(1), TimedPing.pong(2)]
+        let move = Data([2]) + (try! JSONEncoder().encode(InputMessage(kind: .move, x: 0.25, y: 0.5)))
+        let sound = AudioPacket(epoch: 1, sequence: 0, timestamp: 1, payload: Data(repeating: 3, count: 1500)).wireMessage()
+        var atHost = [Data](), atViewer = [Data]()
+        var started = false, moved = false, heard = false
+        var sent = 0, received = 0
+        var held: (() -> Void)?
+        host.onPacket = { _, data in
+            if data == move { moved = true } else { atHost.append(data) }
+        }
+        v.onPacket = { data in
+            if data == sound { heard = true } else { atViewer.append(data) }
+        }
+        v.onVideo = { frame, retire in
+            precondition(received < frames.count && frame.message == frames[received])
+            received += 1
+            // Delivery credit must not depend on the renderer completing the first frame.
+            if received == 1 { held = retire } else { retire() }
+        }
+        func advance(_ tries: Int = 0) {
+            guard tries < 600 else { self.fail("UDP session timeout: started=\(started) sent=\(sent) received=\(received) controls=\(atHost.count)/\(atViewer.count) move=\(moved) audio=\(heard) closed=\(v.closed)") }
+            if v.closed {
+                if h.closed {
+                    precondition(!h.udpActive && !v.udpActive && self.host.active == nil && self.host.peers.isEmpty)
+                    self.listener.cancel()
+                    print("PASS UDP-only peers: TCP cancelled, reliable controls, move, audio, oversized video, delivery credit and remote close")
+                    print("SELF-TEST PASS"); exit(0)
+                }
+            } else if !started, h.udpActive, v.udpActive, case .cancelled = h.connection.state, case .cancelled = v.connection.state {
+                precondition(h.lane == nil && v.lane == nil)
+                started = true
+                for packet in toHost { v.send(packet) }
+                for packet in toViewer { h.send(packet) }
+                v.sendLatestMove(move); h.sendAudio(sound)
+                for data in frames { h.frame(data) { sent += 1 } }
+            } else if started, moved, heard, atHost == toHost, atViewer == toViewer,
+                      sent == frames.count, received == frames.count, h.videoMetrics?.outstandingFrames == 0 {
+                precondition(h.udpActive && v.udpActive && h.sentVideoCount == UInt64(frames.count) && held != nil)
+                held?(); held = nil
+                v.onClose = nil; v.close()
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) { advance(tries + 1) }
+        }
+        advance()
     }
 }
