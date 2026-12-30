@@ -85,8 +85,10 @@ final class Viewer: NSView {
         guard queuedFrames.count < 64 else { completed(false); return }
         let wasEmpty = queuedFrames.isEmpty
         queuedFrames.append(QueuedFrame(frame: frame, completed: completed))
-        if wasEmpty { progressTime = ProcessInfo.processInfo.systemUptime; watchGeneration += 1; watchProgress(watchGeneration) }
+        if wasEmpty { progressTime = ProcessInfo.processInfo.systemUptime }
         drainFrames()
+        // Most frames drain synchronously. Only a real backlog needs a watchdog.
+        if wasEmpty && !queuedFrames.isEmpty { watchGeneration += 1; watchProgress(watchGeneration) }
     }
     private func drainFrames() {
         guard !drainingFrames else { return }
@@ -139,10 +141,11 @@ final class Viewer: NSView {
         // A full-screen Space can already exclude the notch. Intersect in view coordinates
         // instead of subtracting the menu bar twice or assuming the window starts at (0,0).
         let frame = screen.frame, insets = screen.safeAreaInsets
-        let top = NSApp.presentationOptions.contains(.hideMenuBar) ? frame.maxY : screen.visibleFrame.maxY
+        // ScreenWindow covers the display. During a Space transition visibleFrame can still
+        // reserve the menu bar, even though the window and its safe area already fill the screen.
         let safe = NSRect(x: frame.minX + insets.left, y: frame.minY + insets.bottom,
                           width: frame.width - insets.left - insets.right,
-                          height: min(frame.maxY - insets.top, top) - frame.minY - insets.bottom)
+                          height: frame.height - insets.top - insets.bottom)
         let onScreen = convert(window.convertFromScreen(safe), from: nil)
         return Self.fittedVideo(videoSize, in: bounds.intersection(safeAreaRect).intersection(onScreen))
     }
@@ -1110,6 +1113,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
     func configureFlow(_ p: Peer, _ request: QualityRequest?) {
+        p.onVideoBlocked = { [weak self, weak p] in
+            guard let self, let p, self.host.active === p else { return }
+            for stream in self.streams { stream.capture.videoWindowBlocked() }
+        }
         p.configureVideoFlow(ack: request?.ack == true, fps: request?.fps.rawValue ?? 30, streams: max(1, request?.screens?.count ?? 1), bitrateBps: (request?.bitrate.mbps ?? 8) * 1_000_000, burstMultiplier: Double(peakSixteenths(request?.priority)) / 2)
     }
     // Per-stream bitrate ceiling (nil: the encoder's own setting) and floor; ACK peers split the connection's ceiling.

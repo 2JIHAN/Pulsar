@@ -1183,6 +1183,14 @@ func latencyTests() throws {
     require(TimedPing.msSince(1_000_000, now: 13_000_000) == 12 && TimedPing.msSince(2, now: 1) == nil && TimedPing.msSince(0, now: 61_000_000_000) == nil, "ping clock")
     print("PASS timed ping/pong [3][kind][UInt64]: roundtrip, plain [3] keepalive left for 0.8/0.9 peers, wrong kind/length rejected, future/stale stamps ignored")
 
+    var blocked = BitrateController(ceilingBps: 8_000_000)
+    require(blocked.cutForBlockedWindow() && blocked.target == 5_600_000, "early cut")
+    for _ in 0..<3 {
+        require(!blocked.cutForBlockedWindow(), "duplicate early cut")
+        require(!blocked.update(skipped: 10, sendMs: nil, rttMs: nil, frameMs: 16.7, deliveryMs: 500), "double cut at tick")
+    }
+    require(blocked.cutForBlockedWindow() && abs(blocked.target - 3_920_000) <= 1, "post-hold cut")
+    print("PASS early congestion feedback holds through partial tick and two full seconds")
     var c = BitrateController(ceilingBps: 20_000_000)
     require(c.floor == 500_000 && BitrateController(ceilingBps: 5_000_000).floor == 500_000 && BitrateController(ceilingBps: 250_000).floor == 250_000, "floors")
     var changes = 0
@@ -1234,6 +1242,16 @@ func latencyTests() throws {
     let aspect = Viewer(frame: NSRect(x: 0, y: 0, width: 1000, height: 1000)); aspect.videoSize = CGSize(width: 2560, height: 1440); aspect.layout()
     let r = aspect.contentRect
     require(aspect.display.videoGravity == .resizeAspect && aspect.display.frame == r && abs(r.width / r.height - 2560.0 / 1440) < 0.001 && r.minY == 218.75, "aspect \(r)")
+    if let screen = NSScreen.main, screen.safeAreaInsets.top == 0, screen.visibleFrame.maxY < screen.frame.maxY {
+        let window = ScreenWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        let viewer = Viewer(frame: NSRect(origin: .zero, size: screen.frame.size))
+        window.contentView = viewer
+        window.setFrame(screen.frame, display: false)
+        viewer.videoSize = screen.frame.size
+        viewer.layout()
+        require(viewer.contentRect == viewer.bounds && viewer.display.frame == viewer.bounds, "menu bar reserved during full-screen entry")
+        print("PASS full-screen video fills the external display before menu bar hiding")
+    }
     let video = CGSize(width: 2304, height: 1440)
     let mac = NSRect(x: 0, y: 0, width: 1512, height: 982)
     let safe = NSRect(x: 0, y: 37, width: 1512, height: 945)
@@ -1567,7 +1585,15 @@ func videoFlowTests() {
     precondition(!bytes.canSend(60_000) && bytes.canSend(50_000) && bytes.outstandingBytes == 200_000)
     precondition(VideoSendWindow(fps: 60, streams: 1, bitrateBps: 1_000_000_000, now: 0).byteBudget == 2 * 1024 * 1024)
 
-    // Oversized: only into an empty ledger, and nothing else until it is acknowledged.
+    // Replay a 9 ms route and the 146713-byte frame seen blocking the 128 KiB window.
+    var burst = VideoSendWindow(fps: 60, streams: 1, bitrateBps: 8_000_000, now: 0)
+    burst.register(1000, now: 0); precondition(burst.acknowledge(1, now: 9 * ms))
+    burst.register(146713, now: 10 * ms)
+    precondition(!burst.canSend(4097))
+    for _ in 0..<4 { precondition(burst.canSend(4096)); burst.register(4096, now: 11 * ms) }
+    precondition(!burst.canSend(1) && burst.acknowledge(6, now: 620 * ms) && burst.outstandingBytes == 0)
+    print("PASS modest overshoot permits at most 16 KiB of small deltas; ACK clears all bytes")
+    // Very large frames remain exclusive.
     var big = VideoSendWindow(fps: 60, streams: 1, bitrateBps: 8_000_000, now: 0)
     big.register(1000, now: 0)
     precondition(!big.canSend(1_000_000))

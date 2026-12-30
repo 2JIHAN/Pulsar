@@ -312,12 +312,17 @@ struct VideoSendWindow {
         let bdp = Double(max(0, bitrateBps)) / 8 * (Double(rttNs) / 1e9 + 0.05) * burstMultiplier
         return max(Self.minBytes, min(Self.maxBytes, Int(bdp)))
     }
-    // A frame larger than the byte budget (a big keyframe) goes only into an empty ledger, and its bytes
-    // then keep everything else out until it is acknowledged.
+    // A modest overshoot must not strand tiny deltas for an entire ACK round trip.
+    // Keep the frame cap and never extend the hard byte limit or admit a second large frame.
     func canSend(_ bytes: Int) -> Bool {
         guard bytes > 0, bytes <= Self.maxWireFrame else { return false }
         if ledger.isEmpty { return true }
-        return ledger.count < frameBudget && outstandingBytes + bytes <= byteBudget
+        guard ledger.count < frameBudget else { return false }
+        let budget = byteBudget
+        if outstandingBytes + bytes <= budget { return true }
+        let first = ledger[0].bytes
+        return first > budget && first <= budget + budget / 4 && bytes <= 4096
+            && outstandingBytes + bytes <= min(Self.maxBytes, first + 16 * 1024)
     }
     mutating func register(_ bytes: Int, now: UInt64 = TimedPing.now()) {
         sent += 1; ledger.append((now, bytes)); outstandingBytes += bytes
@@ -452,6 +457,8 @@ final class Peer {
     // Host side: nil until configured; `window` nil after configuring means the legacy unbounded path.
     private(set) var videoAck: Bool?
     private var window: VideoSendWindow?
+    var onVideoBlocked: (() -> Void)?
+    private var watchedSend: UInt64?
     private var queued = [(data: Data, valid: () -> Bool, sent: () -> Void)]()
     // Each Capture holds at most two unsent outputs; more means a caller bug, so close instead of growing.
     static let maxQueuedFrames = 24
@@ -637,7 +644,20 @@ final class Peer {
         while ready, !closed, let head = queued.first {
             if !head.valid() { queued.removeFirst(); head.sent(); continue }
             let bytes = head.data.count + 4
-            guard window?.canSend(bytes) == true else { return }
+            guard window?.canSend(bytes) == true else {
+                // Probe once per blocked head, not on every capture or every ACK.
+                if let w = window, watchedSend != w.sent, onVideoBlocked != nil {
+                    let sent = w.sent, acked = w.acked
+                    watchedSend = sent
+                    let delay = Double(w.minimumRttNs ?? VideoSendWindow.seedRttNs) / 1e9 + VideoSendWindow.jitterSlackSeconds
+                    DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                        guard let self, !self.closed, self.window?.sent == sent, self.window?.acked == acked,
+                              self.queued.first?.valid() == true else { return }
+                        self.onVideoBlocked?()
+                    }
+                }
+                return
+            }
             queued.removeFirst()
             window?.register(bytes)
             let sent = head.sent

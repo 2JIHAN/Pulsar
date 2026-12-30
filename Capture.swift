@@ -23,6 +23,13 @@ struct BitrateController {
     init(ceilingBps: Int, floorBps: Int = 500_000) {
         ceiling = ceilingBps; floor = min(ceilingBps, max(100_000, floorBps)); target = ceilingBps
     }
+    // An asynchronous cut can land just before a regular tick. Include that partial second in the hold.
+    mutating func cutForBlockedWindow() -> Bool {
+        guard hold == 0, target > floor else { return false }
+        target = max(floor, Int(Double(target) * 0.7))
+        calm = 0; hold = 3
+        return true
+    }
     // Returns true when the target changed.
     mutating func update(skipped: Int, sendMs: Double?, rttMs: Double?, frameMs: Double, deliveryMs: Double? = nil) -> Bool {
         var rttRise = false
@@ -403,6 +410,15 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
             self.ceilingBps = ceilingBps
             self.bitrate = adaptive ? BitrateController(ceilingBps: ceilingBps, floorBps: floorBps) : nil
             self.encoder?.setBitrate(ceilingBps)
+        }
+    }
+    func videoWindowBlocked() {
+        queue.async {
+            guard self.feedbackWarmupTicks == 0, self.slots.hasPending,
+                  self.bitrate?.cutForBlockedWindow() == true, let b = self.bitrate else { return }
+            self.encoder?.setBitrate(b.target)
+            StreamPerformanceLog.shared.record(["side": "hostControl", "event": "blockedWindow", "targetBps": b.target,
+                                                "stream": self.streamIndex.map(Int.init) ?? 0])
         }
     }
     // Called on main once per second; deliveryMs is ACK delay above the path minimum, not propagation RTT.
