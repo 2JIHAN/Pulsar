@@ -4,8 +4,8 @@ import Foundation
 // TCP carries the mode barriers. UDP cannot create a session or deliver input/control.
 final class VideoLane {
     static let type: UInt8 = 18
-    private enum Control: UInt8 { case port = 1, challenge, confirmed, begin, resume, piece }
-    private enum Phase { case opening, probing, confirmed, active, closed }
+    private enum Control: UInt8 { case port = 1, challenge, confirmed, begin, resume, piece, ready, receipt }
+    private enum Phase { case opening, probing, confirmed, starting, draining, active, idle, closed }
     private weak var peer: Peer?
     private let socket: VideoSocket
     private let sender: Bool
@@ -16,6 +16,8 @@ final class VideoLane {
     private(set) var packets = 0
     private(set) var receivedThrough: UInt64 = 0
     var available: Bool { phase != .closed }
+    private var retryDelay = 1
+    private var enabled = true
     private var checking = false
     private(set) var replaying = false
     private var tcpFrame = Data()
@@ -38,13 +40,39 @@ final class VideoLane {
         guard let socket = VideoSocket(connection: peer.connection, allowLoopback: allowLoopback) else { return nil }
         self.socket = socket; self.peer = peer; sender = peer.kind == .owner
         socket.onPacket = { [weak self] data in self?.receive(data) }
-        if !sender { control(.port, be(socket.port)); expireHandshake() }
+        if !sender { control(.port, be(socket.port)) }
     }
-    private func expireHandshake() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
-            guard let self, !self.active, self.available else { return }
-            self.log("probeTimeout"); self.close()
+    // The host owns the retry clock. TCP remains usable throughout the probe.
+    // Each attempt has a fresh token, including on the same connected UDP socket.
+    private func challenge() {
+        guard sender, enabled, !replaying, phase == .idle else { return }
+        token = withUnsafeBytes(of: UUID().uuid) { Data($0) }
+        phase = .probing
+        control(.challenge, be(socket.port) + token)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self, token] in
+            guard let self, self.token == token, !self.active, self.phase != .idle, self.available else { return }
+            self.fallback("probeTimeout")
         }
+    }
+    private func retry() {
+        guard enabled, phase == .idle else { return }
+        let delay = retryDelay
+        retryDelay = min(16, delay * 2)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(delay)) { [weak self, token] in
+            guard let self, self.token == token, self.phase == .idle else { return }
+            self.challenge()
+        }
+    }
+    // After ready, stop adding TCP frames just long enough to retire the tail.
+    // Otherwise the first UDP delta could overtake its TCP reference.
+    func waitingForTCP(_ outstanding: Int) -> Bool {
+        guard phase == .draining else { return false }
+        guard outstanding == 0 else { return true }
+        phase = .active; log("udp")
+        return false
+    }
+    static func receipt(_ n: UInt64) -> Data {
+        Data([type, Control.receipt.rawValue]) + withUnsafeBytes(of: n.bigEndian) { Data($0) }
     }
     private func be<T: FixedWidthInteger>(_ n: T) -> Data { withUnsafeBytes(of: n.bigEndian) { Data($0) } }
     private func number(_ bytes: Data) -> UInt64 { bytes.reduce(0) { ($0 << 8) | UInt64($1) } }
@@ -55,20 +83,25 @@ final class VideoLane {
         switch action {
         case .port where sender && phase == .opening && body.count == 2:
             guard socket.connect(port: UInt16(number(body))) else { close(); return }
-            token = withUnsafeBytes(of: UUID().uuid) { Data($0) }
-            phase = .probing; expireHandshake()
-            control(.challenge, be(socket.port) + token)
-        case .challenge where !sender && phase == .opening && body.count == 18:
-            guard socket.connect(port: UInt16(number(body.prefix(2)))) else { close(); return }
+            phase = .idle; challenge()
+        case .challenge where !sender && (phase == .opening || phase == .idle) && body.count == 18:
+            if phase == .opening && !socket.connect(port: UInt16(number(body.prefix(2)))) { close(); return }
             phase = .probing; token = Data(body.suffix(16))
             probe(3)
-        case .confirmed where sender && phase == .confirmed && body.isEmpty:
-            phase = .active; control(.begin); log("udp")
+        case .confirmed where sender && phase == .confirmed && body == token:
+            phase = .starting; control(.begin)
         case .begin where !sender && phase == .confirmed && body.isEmpty:
-            phase = .active; log("udp"); drain()
-        case .resume where !sender && body.isEmpty:
-            log("tcp"); close()
-        case .piece where !sender && (active || phase == .closed):
+            phase = .active; log("ready"); control(.ready, token)
+        case .ready where sender && phase == .starting && body == token:
+            phase = .draining; peer.pumpVideo()
+        case .resume where !sender && body.isEmpty && available:
+            log("tcp"); resetUDP()
+            // The path may have lost receipts rather than video. Reconfirm the
+            // contiguous prefix over TCP without waiting for decoder completion.
+            peer.confirmTCPReceipt()
+        case .receipt where sender && body.count == 8:
+            peer.receivedVideo(through: number(body))
+        case .piece where !sender:
             guard body.count > 12, body.count <= Self.pieceBytes + 12 else { peer.close(); return }
             let id = number(body.prefix(8))
             // A lost UDP receipt may cause replay of a frame already at the renderer.
@@ -88,7 +121,9 @@ final class VideoLane {
     private func probe(_ left: Int) {
         guard phase == .probing, left > 0 else { return }
         _ = socket.send(token)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in self?.probe(left - 1) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self, token] in
+            if self?.token == token { self?.probe(left - 1) }
+        }
     }
     private func receive(_ packet: Data) {
         guard token.count == 16, packet.prefix(16) == token else { return }
@@ -96,7 +131,7 @@ final class VideoLane {
             if sender && (phase == .probing || phase == .confirmed) {
                 phase = .confirmed; _ = socket.send(token)
             } else if !sender && phase == .probing {
-                phase = .confirmed; control(.confirmed)
+                phase = .confirmed; control(.confirmed, token)
             }
             return
         }
@@ -104,11 +139,13 @@ final class VideoLane {
         let id = number(packet.dropFirst(16).prefix(8))
         if sender {
             guard active, flights[id] != nil else { return }
-            if packet.count == 25 && packet.last == 1 { receivedThrough = max(receivedThrough, id) }
-            else if packet.count.isMultiple(of: 2) { repair(id, packet.dropFirst(24)) }
+            if packet.count == 25 && packet.last == 1 {
+                receivedThrough = max(receivedThrough, id); retryDelay = 1
+                peer?.receivedVideo(through: id)
+            } else if packet.count.isMultiple(of: 2) { repair(id, packet.dropFirst(24)) }
             return
         }
-        guard active || phase == .confirmed, let peer else { return }
+        guard active, let peer else { return }
         if id < peer.nextVideoID {
             if packet.count == 24 && id <= receivedThrough { _ = socket.send(token + be(receivedThrough) + Data([1])) }
             return
@@ -135,7 +172,7 @@ final class VideoLane {
         while active, let part = parts[peer.nextVideoID], part.complete {
             parts.removeValue(forKey: peer.nextVideoID); allocated -= part.bytes
             requested = nil; delivered = true
-            peer.receiveVideoMessage(part.data, start: firstByte)
+            peer.receiveVideoMessage(part.data, start: firstByte, datagram: true)
             firstByte = parts.isEmpty ? 0 : TimedPing.now()
         }
         if delivered && active {
@@ -150,7 +187,7 @@ final class VideoLane {
         guard active, let id = peer?.nextVideoID, id <= highest, requested != id else { return }
         requested = id
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.002) { [weak self] in
-            guard let self, self.active, self.peer?.nextVideoID == id else { return }
+            guard let self, self.active, self.requested == id, self.peer?.nextVideoID == id else { return }
             var request = self.token + self.be(id)
             if let part = self.parts[id] {
                 for i in part.missing { request.append(self.be(UInt16(i))) }
@@ -204,12 +241,9 @@ final class VideoLane {
         if !flights.isEmpty { flights = flights.filter { $0.key > id } }
     }
     private func checkProgress() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
-            guard let self, self.active else { return }
-            // Renderer completion can lag packet receipt. Probe the first actual gap,
-            // not an earlier frame waiting for a renderer ACK.
-            guard let id = self.flights.keys.filter({ $0 > self.receivedThrough }).min(),
-                  let f = self.flights[id] else { self.checking = false; return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self, token] in
+            guard let self, self.token == token, self.active else { return }
+            guard let id = self.flights.keys.min(), let f = self.flights[id] else { self.checking = false; return }
             let age = TimedPing.msSince(f.at) ?? 0
             let rtt = self.peer?.videoMetrics?.minimumRttMs ?? 50
             let transfer = Double(f.data.count) * 8000 / Double(max(1_000_000, self.peer?.videoBudgetBps ?? 0))
@@ -218,17 +252,27 @@ final class VideoLane {
             self.checkProgress()
         }
     }
-    func fallback(_ reason: String) {
-        guard sender, active, let peer else { close(); return }
-        let pending = flights.filter { $0.key > receivedThrough }.sorted { $0.key < $1.key }
+    private func resetUDP() {
+        phase = .idle; checking = false
+        flights.removeAll(); parts.removeAll(); allocated = 0
+        highest = 0; requested = nil; firstByte = 0
+    }
+    func fallback(_ reason: String, retryEnabled: Bool = true) {
+        guard sender, available, let peer else { return }
+        enabled = retryEnabled
+        guard phase != .opening, !replaying else { return }
+        if phase == .idle { challenge(); return }
+        let pending = flights.sorted { $0.key < $1.key }
         replaying = !pending.isEmpty
-        control(.resume); log(reason); close()
+        control(.resume); log(reason); resetUDP()
         func replay(_ i: Int) {
             guard !peer.closed else { return }
-            guard i < pending.count else { replaying = false; peer.pumpVideo(); return }
+            guard i < pending.count else {
+                replaying = false; retry(); peer.pumpVideo(); return
+            }
             reliable(pending[i].value.data, id: pending[i].key) { replay(i + 1) }
         }
-        if replaying { replay(0) }
+        replay(0)
     }
     // Bound each TCP submission so audio and control can run between pieces.
     // These messages are only used by peers that negotiated the lane.
@@ -243,6 +287,6 @@ final class VideoLane {
         StreamPerformanceLog.shared.record(["side": "videoLane", "sender": sender, "event": event, "packets": packets, "repairs": repairs])
     }
     func close() {
-        phase = .closed; socket.close(); flights.removeAll(); parts.removeAll()
+        resetUDP(); phase = .closed; socket.close()
     }
 }

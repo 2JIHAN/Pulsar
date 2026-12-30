@@ -403,9 +403,13 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     static let refineDelay = 0.2, refineBoost = 3
     private var lastPixel: CVImageBuffer?
     private var frameGeneration = 0
+    private var keyframeRetryGeneration: Int?
     func requestKeyframe() {
         queue.async { [self] in
-            guard self.active, !self.needsKeyframe else { return }
+            // A failed encode leaves needsKeyframe set, but an idle screen has no
+            // next capture. Coalesce requests per surface attempt, not per flag.
+            guard self.active, self.keyframeRetryGeneration != self.frameGeneration else { return }
+            self.keyframeRetryGeneration = self.frameGeneration
             self.needsKeyframe = true
             // ScreenCaptureKit need not deliver another frame on an idle desktop.
             // Reuse the last surface; a new capture supersedes this retry.

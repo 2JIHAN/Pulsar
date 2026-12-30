@@ -278,9 +278,36 @@ func encodeTestFrames(width: Int, height: Int, keyframes: Set<Int>, count: Int, 
     precondition(messages.count == count && messages.allSatisfy { $0 != nil })
     return messages.map { $0! }
 }
+func viewerBacklogTest(_ frames: [VideoFrame]) {
+    let v = Viewer(frame: NSRect(x: 0, y: 0, width: 640, height: 360))
+    var asks = 0, retired = Set<Int>()
+    v.onNeedKeyframe = { asks += 1 }
+    func push(_ frame: VideoFrame, _ id: Int) {
+        v.enqueue(frame, lowLatency: true) { ok in
+            precondition(ok && retired.insert(id).inserted)
+        }
+    }
+    // Nested delivery holds the outer drain open without mocking AVFoundation.
+    v.enqueue(frames[0], lowLatency: true) { ok in
+        precondition(ok && retired.insert(0).inserted && v.format != nil)
+        for id in 1...4 { push(frames[1], id) }
+        precondition(v.queuedFrameCount == 4)
+        push(frames[1], 5)
+        precondition(v.queuedFrameCount == 0 && v.format == nil && asks == 1)
+        push(frames[1], 6)
+        precondition(asks == 1 && v.queuedFrameCount == 0 && v.format == nil)
+        push(frames[4], 7)
+    }
+    let end = Date().addingTimeInterval(1)
+    while retired.count < 8 && Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+    precondition(retired == Set(0...7) && v.format != nil && asks == 1 && v.queuedFrameCount == 0)
+    v.clear()
+}
+
 func videoTests() throws {
     let messages = try encodeTestFrames(width: 1280, height: 720, keyframes: [0, 4], count: 6)
     let frames = try messages.map(VideoFrame.parse)
+    viewerBacklogTest(frames)
     precondition(frames.map(\.keyframe) == [true, false, false, false, true, false] && frames.allSatisfy { $0.codec == .h264 })
     precondition(zip(frames, messages).allSatisfy { $0.message == $1 } && frames[0].parameterSets.count == 2 && frames[1].parameterSets.isEmpty)
     let format = videoFormat(frames[0])!
@@ -1511,7 +1538,7 @@ func videoFlowTests() {
 
     // Negotiation: old JSON decodes without ack, new viewers ask, the host echoes only what was asked.
     let oldReq = Data([QualityRequest.messageType]) + Data(#"{"codec":"auto","chroma":"420","bitrate":0,"maxResolution":"1080p","fps":30,"hevcDecode":true}"#.utf8)
-    precondition(QualityRequest.decodeWire(oldReq)?.ack == nil && QualityRequest.decodeWire(oldReq)?.udpVideo == nil)
+    precondition(QualityRequest.decodeWire(oldReq)?.ack == nil && QualityRequest.decodeWire(oldReq)?.udpVideo2 == nil)
     let manual = QualityRequest(codec: .auto, chroma: .yuv420, bitrate: .auto, maxResolution: .p1080, fps: .fps30, hevcDecode: true)
     precondition(manual.ack == nil && EffectiveQuality.resolve(manual, hostHEVCEncode: true).ack == false)
     let show = String(repeating: "A", count: 64)
@@ -1526,8 +1553,8 @@ func videoFlowTests() {
     var eff = EffectiveQuality.resolve(req, hostHEVCEncode: true, virtualDisplay: true, hostBuild: String(repeating: "B", count: 32), hostDockGesture: true)
     eff.priority = .quality
     precondition(eff.ack && eff.wireMessage().count <= EffectiveQuality.maxWireBytes && EffectiveQuality.decodeWire(eff.wireMessage()) == eff)
-    precondition(EffectiveQuality.legacyDefaults.ack == false && EffectiveQuality.decodeWire(oldEff)?.udpVideo == nil)
-    var udp = req; udp.udpVideo = true; eff.udpVideo = true
+    precondition(EffectiveQuality.legacyDefaults.ack == false && EffectiveQuality.decodeWire(oldEff)?.udpVideo2 == nil)
+    var udp = req; udp.udpVideo2 = true; eff.udpVideo2 = true
     precondition(QualityRequest.decodeWire(udp.wireMessage()) == udp && EffectiveQuality.decodeWire(eff.wireMessage()) == eff)
     let token = Data(repeating: 5, count: 16), raw = Data(repeating: 6, count: 3000)
     let assembly = VideoAssembly(bytes: raw.count)
@@ -1757,7 +1784,7 @@ extension TailnetHostTest {
                 }
             }
             if stage == 3, sent == frames.count, received == frames.count, h.videoMetrics?.outstandingFrames == 0 {
-                precondition(held != nil && h.lane?.active == true)
+                precondition(held != nil && h.lane?.active == true && h.consumedVideoCount <= 4)
                 held?(); held = nil
                 print("PASS owner UDP, oversized TCP reference, mid-frame fallback, automatic retry, held renderer, input and audio")
                 v.onVideo = nil; self.testClipboard(); return

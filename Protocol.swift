@@ -454,6 +454,9 @@ final class Peer {
     private(set) var videoAcknowledgementsEnabled = false
     private var ackInFlight = false
     private var ackSent: UInt64 = 0
+    private var tcpReceived: UInt64 = 0
+    private var receiptSent: UInt64 = 0
+    private(set) var consumedVideoCount: UInt64 = 0
     // Host side: nil until configured; `window` nil after configuring means the legacy unbounded path.
     private(set) var videoAck: Bool?
     private var window: VideoSendWindow?
@@ -468,10 +471,10 @@ final class Peer {
               kind == .owner ? videoAck == true : videoAcknowledgementsEnabled else { return }
         lane = VideoLane(peer: self, allowLoopback: allowLoopback)
     }
-    func receiveVideoMessage(_ data: Data, start: UInt64) {
+    func receiveVideoMessage(_ data: Data, start: UInt64, datagram: Bool = false) {
         guard !closed, let frame = try? VideoFrame.parse(data) else { close(); return }
         packetStart = start
-        deliver(Inbound(packet: data, start: start, hello: false, video: frame))
+        deliver(Inbound(packet: data, start: start, hello: false, video: frame), datagram: datagram)
     }
     var onVideoBlocked: (() -> Void)?
     private var watchedSend: UInt64?
@@ -553,7 +556,17 @@ final class Peer {
         guard !closed else { return }
         if fault { close() } else if complete || error != nil { if let error { failure = error }; close() } else { receive() }
     }
-    private func deliver(_ item: Inbound) {
+    // Both renderer completion and a contiguous receipt prove delivery. They can
+    // arrive in either order. Only completion must be monotonic on the TCP stream.
+    func receivedVideo(through n: UInt64) {
+        guard let w = window, n <= w.sent else { close(); return }
+        guard n > w.acked else { return }
+        guard window?.acknowledge(n) == true else { close(); return }
+        lane?.acknowledged(n)
+        if n == sentVideoCount { bulkInFlight = false }
+        pumpVideo()
+    }
+    private func deliver(_ item: Inbound, datagram: Bool = false) {
         let packet = item.packet
         if packet.first == VideoLane.type {
             guard let lane else { close(); return }
@@ -561,18 +574,22 @@ final class Peer {
         }
         if packet.first == FrameAck.messageType {
             // Only a host that negotiated ACKs accepts them; anything malformed or inconsistent closes.
-            guard let n = FrameAck.decode(packet), window?.acknowledge(n) == true else { close(); return }
-            lane?.acknowledged(n)
-            if n == sentVideoCount { bulkInFlight = false }
-            pumpVideo(); return
+            guard let n = FrameAck.decode(packet), n >= consumedVideoCount else { close(); return }
+            consumedVideoCount = n
+            receivedVideo(through: n); return
         }
         guard packet.first == 4 || packet.first == 8 else { onPacket?(packet); return }
         let ordinal = inbound.receive()
+        if !datagram && lane != nil { confirmTCPReceipt() }
         guard let onVideo else { onPacket?(packet); retire(ordinal); return }
         guard let frame = item.video else { close(); return }
         onVideo(frame) { [weak self] in
             if Thread.isMainThread { self?.retire(ordinal) } else { DispatchQueue.main.async { self?.retire(ordinal) } }
         }
+    }
+    func confirmTCPReceipt() {
+        tcpReceived = inbound.received
+        sendAck()
     }
     private func retire(_ ordinal: UInt64) {
         guard !closed else { return }
@@ -587,9 +604,15 @@ final class Peer {
     // One ACK in flight; the newest count goes out when it completes. Kept out of pendingControl, whose
     // cap would close a peer whose uplink is briefly slow.
     private func sendAck() {
-        guard videoAcknowledgementsEnabled, ready, !closed, !ackInFlight, inbound.consumed > ackSent else { return }
-        ackSent = inbound.consumed; ackInFlight = true
-        connection.send(content: PacketParser.frame(FrameAck.wire(ackSent)), completion: .contentProcessed { [weak self] e in
+        guard videoAcknowledgementsEnabled, ready, !closed, !ackInFlight else { return }
+        let packet: Data
+        if tcpReceived > max(receiptSent, inbound.consumed) {
+            receiptSent = tcpReceived; packet = VideoLane.receipt(tcpReceived)
+        } else if inbound.consumed > ackSent {
+            ackSent = inbound.consumed; packet = FrameAck.wire(ackSent)
+        } else { return }
+        ackInFlight = true
+        connection.send(content: PacketParser.frame(packet), completion: .contentProcessed { [weak self] e in
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.ackInFlight = false
@@ -662,6 +685,7 @@ final class Peer {
     // Counts a frame only when it is handed to the socket. The send completion releases the encoder
     // slot; only the viewer's ACK frees the window.
     func pumpVideo() {
+        if lane?.waitingForTCP(window?.outstandingFrames ?? 0) == true { return }
         while ready, !closed, !writingUDP, lane?.replaying != true, let head = queued.first {
             if !head.valid() { queued.removeFirst(); head.sent(); continue }
             let bytes = head.data.count + 4
@@ -1268,7 +1292,8 @@ struct QualityRequest: Codable, Equatable {
     var audio: [String]? = nil
     var live: Bool? = nil
     var revision: UInt32? = nil
-    var udpVideo: Bool? = nil
+    // A distinct key keeps 0.23.0 peers on their original TCP/FrameAck path.
+    var udpVideo2: Bool? = nil
 
     func wireMessage() -> Data {
         let json = (try? JSONEncoder().encode(self)) ?? Data()
@@ -1331,10 +1356,10 @@ struct EffectiveQuality: Codable, Equatable {
     var audio: String? = nil
     var live: Bool = false
     var revision: UInt32? = nil
-    var udpVideo: Bool? = nil
+    var udpVideo2: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
-        case codec, chroma, bitrateMbps, maxResolution, fps, virtualDisplay, timing, cursor, dockGesture, priority, ack, clipboard, audio, live, revision, udpVideo
+        case codec, chroma, bitrateMbps, maxResolution, fps, virtualDisplay, timing, cursor, dockGesture, priority, ack, clipboard, audio, live, revision, udpVideo2
     }
 
     init(codec: ResolvedCodec, chroma: ChromaOption, bitrateMbps: Int, maxResolution: MaxResolutionOption, fps: FPSOption, virtualDisplay: Bool = false, timing: Bool = false, cursor: Bool = false, dockGesture: Bool = false, ack: Bool = false) {
@@ -1367,7 +1392,7 @@ struct EffectiveQuality: Codable, Equatable {
         audio = try c.decodeIfPresent(String.self, forKey: .audio)
         live = try c.decodeIfPresent(Bool.self, forKey: .live) ?? false
         revision = try c.decodeIfPresent(UInt32.self, forKey: .revision)
-        udpVideo = try c.decodeIfPresent(Bool.self, forKey: .udpVideo)
+        udpVideo2 = try c.decodeIfPresent(Bool.self, forKey: .udpVideo2)
     }
 
     static let legacyDefaults = EffectiveQuality(codec: .h264, chroma: .yuv420, bitrateMbps: 8, maxResolution: .p1080, fps: .fps30)

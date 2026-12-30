@@ -74,25 +74,42 @@ final class Viewer: NSView {
     private var rendererPressure = RendererBackpressure()
     private(set) var rendererResets = 0
     private(set) var waitingForKeyframe = 0
-    private struct QueuedFrame { let frame: VideoFrame; let completed: (Bool) -> Void }
+    private struct QueuedFrame {
+        let frame: VideoFrame
+        let deadline: TimeInterval?
+        let completed: (Bool) -> Void
+        var bytes: Int { frame.parameterSets.reduce(frame.avcc.count) { $0 + $1.count } }
+    }
+    private var recoveryGeneration: Int?
     private var queuedFrames = [QueuedFrame]()
     private var requestingFrames = false
     private var drainingFrames = false
     private var progressTime = ProcessInfo.processInfo.systemUptime
     private var watchGeneration = 0
     var queuedFrameCount: Int { queuedFrames.count }
-    func enqueue(_ frame: VideoFrame, completed: @escaping (Bool) -> Void) {
+    func enqueue(_ frame: VideoFrame, lowLatency: Bool = false, completed: @escaping (Bool) -> Void) {
         // Only a self-contained frame can replace the waiting decode chain.
-        if frame.keyframe && !queuedFrames.isEmpty {
-            let renderer = display.sampleBufferRenderer
-            if requestingFrames { renderer.stopRequestingMediaData(); requestingFrames = false }
-            renderer.flush(); format = nil; rendererPressure.reset()
-            finishQueuedFrames()
+        if frame.keyframe {
+            recoveryGeneration = nil
+            if !queuedFrames.isEmpty { discardBacklog() }
         }
-        guard queuedFrames.count < 64 else { completed(false); return }
+        let now = ProcessInfo.processInfo.systemUptime
+        let item = QueuedFrame(frame: frame, deadline: lowLatency ? now + 0.1 : nil, completed: completed)
+        if lowLatency {
+            // Receipts no longer pace rendering. Allow a full-size keyframe, but never
+            // evict a reference and keep its dependents, even if the renderer trickles.
+            if queuedFrames.count >= 4 || queuedFrames.reduce(item.bytes, { $0 + $1.bytes }) > PacketParser.limit
+                || (queuedFrames.first?.deadline ?? .infinity) <= now {
+                recoverBacklog()
+                completed(true); return
+            }
+            if !frame.keyframe && format == nil && queuedFrames.isEmpty {
+                waitingForKeyframe += 1; awaitKeyframe(); completed(true); return
+            }
+        } else if queuedFrames.count >= 64 { completed(false); return }
         let wasEmpty = queuedFrames.isEmpty
-        queuedFrames.append(QueuedFrame(frame: frame, completed: completed))
-        if wasEmpty { progressTime = ProcessInfo.processInfo.systemUptime }
+        queuedFrames.append(item)
+        if wasEmpty { progressTime = now }
         drainFrames()
         // Most frames drain synchronously. Only a real backlog needs a watchdog.
         if wasEmpty && !queuedFrames.isEmpty { watchGeneration += 1; watchProgress(watchGeneration) }
@@ -101,10 +118,14 @@ final class Viewer: NSView {
         guard !drainingFrames else { return }
         drainingFrames = true; defer { drainingFrames = false }
         let renderer = display.sampleBufferRenderer
-        while !queuedFrames.isEmpty && renderer.isReadyForMoreMediaData {
+        while let head = queuedFrames.first, renderer.isReadyForMoreMediaData {
+            if let deadline = head.deadline, deadline <= ProcessInfo.processInfo.systemUptime {
+                recoverBacklog(); return
+            }
             let item = queuedFrames.removeFirst()
-            let ok = show(item.frame)
+            let ok = show(item.frame, lowLatency: item.deadline != nil)
             progressTime = ProcessInfo.processInfo.systemUptime
+            if item.deadline != nil && ok && format == nil { recoverBacklog() }
             item.completed(ok)
         }
         if queuedFrames.isEmpty {
@@ -116,15 +137,39 @@ final class Viewer: NSView {
         }
     }
     private func watchProgress(_ generation: Int) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.125) { [weak self] in
-            guard let self, self.watchGeneration == generation, !self.queuedFrames.isEmpty else { return }
-            if ProcessInfo.processInfo.systemUptime - self.progressTime >= 0.25 {
-                let renderer = self.display.sampleBufferRenderer
-                if self.requestingFrames { renderer.stopRequestingMediaData(); self.requestingFrames = false }
-                renderer.flush(); self.format = nil; self.rendererPressure.reset(); self.rendererResets += 1
-                self.finishQueuedFrames()
-                self.requestKeyframe()
-            } else { self.watchProgress(generation) }
+        let delay = queuedFrames.first?.deadline.map { max(0, $0 - ProcessInfo.processInfo.systemUptime) } ?? 0.125
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.watchGeneration == generation, let head = self.queuedFrames.first else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            if let deadline = head.deadline {
+                if now >= deadline { self.recoverBacklog(); return }
+            } else if now - self.progressTime >= 0.25 {
+                self.discardBacklog(); self.rendererResets += 1; self.requestKeyframe(); return
+            }
+            self.watchProgress(generation)
+        }
+    }
+    private func discardBacklog() {
+        let renderer = display.sampleBufferRenderer
+        if requestingFrames { renderer.stopRequestingMediaData(); requestingFrames = false }
+        renderer.flush(); format = nil; rendererPressure.reset()
+        finishQueuedFrames()
+    }
+    private func recoverBacklog() {
+        discardBacklog(); rendererResets += 1
+        awaitKeyframe()
+    }
+    private func awaitKeyframe() {
+        // No more deltas may arrive on an idle screen. Retry even when the first
+        // request was throttled, but keep just one timer until a keyframe or clear.
+        guard recoveryGeneration == nil else { return }
+        let generation = watchGeneration
+        recoveryGeneration = generation
+        requestKeyframe()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            guard let self, self.recoveryGeneration == generation else { return }
+            self.recoveryGeneration = nil
+            self.awaitKeyframe()
         }
     }
     private func finishQueuedFrames() {
@@ -159,7 +204,8 @@ final class Viewer: NSView {
     // Returns false for a frame that must close the connection. Non-keyframes without a usable
     // decoder state are skipped until the next keyframe: a 0.10+ host sends one when asked (a 60 s
     // safety interval otherwise), older hosts every 2 s anyway.
-    func show(_ frame: VideoFrame) -> Bool {
+    func show(_ frame: VideoFrame) -> Bool { show(frame, lowLatency: false) }
+    private func show(_ frame: VideoFrame, lowLatency: Bool) -> Bool {
         let renderer = display.sampleBufferRenderer
         let congested = format != nil && rendererPressure.observe(ready: renderer.isReadyForMoreMediaData, now: ProcessInfo.processInfo.systemUptime)
         if renderer.status == .failed || congested {
@@ -175,7 +221,10 @@ final class Viewer: NSView {
                 videoSize = CGSize(width: Int(d.width), height: Int(d.height))
             }
         }
-        if let format, let sample = videoSample(frame, format: format) { renderer.enqueue(sample) }
+        if let format {
+            if let sample = videoSample(frame, format: format) { renderer.enqueue(sample) }
+            else if lowLatency { self.format = nil }
+        }
         return true
     }
     // One request per 2 s until a keyframe arrives: a large keyframe on a slow link can take over a
@@ -184,7 +233,12 @@ final class Viewer: NSView {
         if let asked = keyframeAsked, now - asked < 2 { return }
         keyframeAsked = now; onNeedKeyframe?()
     }
-    func clear() { format = nil; videoSize = .zero; rendererPressure.reset(); if requestingFrames { display.sampleBufferRenderer.stopRequestingMediaData(); requestingFrames = false }; finishQueuedFrames(); display.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil) }
+    func clear() {
+        recoveryGeneration = nil; keyframeAsked = nil
+        format = nil; videoSize = .zero; rendererPressure.reset()
+        if requestingFrames { display.sampleBufferRenderer.stopRequestingMediaData(); requestingFrames = false }
+        finishQueuedFrames(); display.sampleBufferRenderer.flush(removingDisplayedImage: true, completionHandler: nil)
+    }
     override func layout() {
         super.layout()
         // The layer frame is already the aspect-fit contentRect; resizeAspect also keeps the first frame
@@ -505,6 +559,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let lane = self.host.active?.lane
                 StreamPerformanceLog.shared.record(["side": "transport", "videoPath": lane?.active == true ? "udp" : "tcp",
                     "udpPackets": lane?.packets ?? 0, "udpRepairs": lane?.repairs ?? 0, "udpReceivedThrough": lane?.receivedThrough ?? 0,
+                    "consumedThrough": self.host.active?.consumedVideoCount ?? 0,
                     "sentThrough": self.host.active?.sentVideoCount ?? 0, "outstandingFrames": feedback.outstandingFrames,
                     "outstandingBytes": feedback.outstandingBytes, "queuedFrames": feedback.queuedFrames,
                     "congestionMs": feedback.congestionMs, "pressureMs": feedback.pressureMs, "minimumRttMs": feedback.minimumRttMs ?? NSNull(), "ledgerFull": feedback.ledgerFull])
@@ -752,7 +807,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         for rs in remoteScreens { rs.window.orderFrontRegardless() }
         (remoteScreen(at: NSEvent.mouseLocation) ?? remoteScreens[0]).window.makeKeyAndOrderFront(nil)
         if usesFullScreenSpace { nextFullScreenTransition() } else { NSApp.presentationOptions = [.hideDock, .hideMenuBar] }
-        sessionView.viewer.format = nil
+        sessionView.viewer.clear()
         requestKeyframes()
         updateSystemInput()
     }
@@ -777,7 +832,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
     // A full-screen window is ordered out only after its exit animation; ordering out during it does not stick.
     func hideScreens() {
         for rs in remoteScreens {
-            rs.viewer.format = nil
+            rs.viewer.clear()
             if !rs.window.styleMask.contains(.fullScreen) { rs.window.orderOut(nil) }
         }
         if !usesFullScreenSpace { NSApp.presentationOptions = [] }
@@ -1144,7 +1199,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         var q = q
         // Old viewers ignore the extra field and never send the start packet.
         q.clipboard = host.active?.kind == .owner ? true : nil
-        q.udpVideo = host.active?.lane?.available == true ? true : nil
+        q.udpVideo2 = host.active?.lane?.available == true ? true : nil
         q.audio = hostAudio?.rawValue; q.live = streamRequest?.live == true; q.revision = streamRequest?.revision
         if let r = streamRequest { q.bitrateMbps = r.bitrate.mbps; q.priority = r.priority }
         return q
@@ -1165,7 +1220,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             for s in streams { applyBitrate(s.capture, req) }
             if let q = lastEffective { let d = decorated(q); lastEffective = d; p.send(d.wireMessage()) }
         case .restart:
-            p.lane?.fallback("restart")
+            p.lane?.fallback("restart", retryEnabled: req.priority == .speed)
             configureFlow(p, req)
             for s in streams { startStream(for: p, request: req, screen: s.screen, streamed: s.capture.streamIndex != nil, source: s.source, size: s.size, existing: s) }
         }
@@ -1177,7 +1232,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         stopStreams()
         streamRequest = request
         configureFlow(p, request)
-        if p.kind == .owner, request?.udpVideo == true, request?.priority == .speed, request?.screens?.count == 1 {
+        if p.kind == .owner, request?.udpVideo2 == true, request?.priority == .speed, request?.screens?.count == 1 {
             p.openVideoLane()
         }
         hostAudio = AudioCodec.choose(request?.audio)
@@ -1292,7 +1347,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if data.first == ScreenSwitch.messageType {
             guard let sw = ScreenSwitch.decodeWire(data), let req = streamRequest, let c = req.screens?.first(where: { $0.id == sw.clientScreenId }) else { p.close(); return }
             if sw.show == ScreenSource.virtualWire { return }
-            p.lane?.fallback("switch")
+            p.lane?.fallback("switch", retryEnabled: req.priority == .speed)
             if let old = streams.first(where: { $0.screen == c.id }) { old.stop(); streams.removeAll { $0 === old }; injector.rects[c.id] = nil }
             startStream(for: p, request: req, screen: c.id, streamed: true, source: ScreenSource(wire: sw.show), size: (c.pixelWidth, c.pixelHeight, c.scale))
             return
@@ -1355,7 +1410,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             for i in self.clientScreens.indices { let choice = saved[self.clientScreens[i].id]; self.clientScreens[i].show = choice == ScreenSource.virtualWire ? nil : choice }
             var req = prefs.request(hevcDecode: VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC), screens: self.clientScreens,
                                     dockGesture: DockGesture.supported ? osBuild : nil)
-            if p.greet, req.priority == .speed, self.clientScreens.count == 1 { req.udpVideo = true }
+            if p.greet, req.priority == .speed, self.clientScreens.count == 1 { req.udpVideo2 = true }
             p.send(req.wireMessage())
             self.sentRequest = req; self.hostLive = false; self.answeredRevision = 0
             // Ready before the host answers: its audio config can arrive ahead of EffectiveQuality. The output
@@ -1388,7 +1443,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     p?.acceptClipboardOffer { done in
                         self.authorize(t.host) { [weak p] allowed in
                             done(allowed)
-                            if allowed && eff.udpVideo == true && self.sentRequest?.udpVideo == true { p?.openVideoLane() }
+                            if allowed && eff.udpVideo2 == true && self.sentRequest?.udpVideo2 == true { p?.openVideoLane() }
                         }
                     }
                 }
@@ -1455,7 +1510,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 consumed()
             }
             if let target {
-                if p?.videoAcknowledgementsEnabled == true { target.enqueue(frame, completed: finish) }
+                if p?.videoAcknowledgementsEnabled == true { target.enqueue(frame, lowLatency: p?.lane != nil && self.sentRequest?.priority == .speed, completed: finish) }
                 else { finish(target.show(frame)) }
             } else { finish(true) }
         }
