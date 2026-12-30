@@ -403,7 +403,19 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
     static let refineDelay = 0.2, refineBoost = 3
     private var lastPixel: CVImageBuffer?
     private var frameGeneration = 0
-    func requestKeyframe() { queue.async { self.needsKeyframe = true } }
+    func requestKeyframe() {
+        queue.async { [self] in
+            guard self.active, !self.needsKeyframe else { return }
+            self.needsKeyframe = true
+            // ScreenCaptureKit need not deliver another frame on an idle desktop.
+            // Reuse the last surface; a new capture supersedes this retry.
+            let generation = self.frameGeneration
+            self.queue.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+                guard let self, self.needsKeyframe, self.frameGeneration == generation else { return }
+                self.refine(generation)
+            }
+        }
+    }
     // Live bitrate change: the running encoder and capture stay; the controller restarts from the new ceiling.
     func updateBitrate(ceilingBps: Int, floorBps: Int, adaptive: Bool) {
         queue.async {
@@ -579,7 +591,7 @@ final class Capture: NSObject, SCStreamOutput, SCStreamDelegate {
         }
         let time = CMClockGetTime(CMClockGetHostTimeClock()), captured = mach_absolute_time()
         guard slots.offer(time: time, captured: captured) else { return }
-        lastPixel = nil
+        frameGeneration += 1 // Supersede any other delayed refinement of this same surface.
         let target = bitrate?.target ?? ceilingBps
         encoder.setBitrate(target * Self.refineBoost)
         submit(pixel, encoder: encoder, time: time, captured: captured)

@@ -82,6 +82,13 @@ final class Viewer: NSView {
     private var watchGeneration = 0
     var queuedFrameCount: Int { queuedFrames.count }
     func enqueue(_ frame: VideoFrame, completed: @escaping (Bool) -> Void) {
+        // Only a self-contained frame can replace the waiting decode chain.
+        if frame.keyframe && !queuedFrames.isEmpty {
+            let renderer = display.sampleBufferRenderer
+            if requestingFrames { renderer.stopRequestingMediaData(); requestingFrames = false }
+            renderer.flush(); format = nil; rendererPressure.reset()
+            finishQueuedFrames()
+        }
         guard queuedFrames.count < 64 else { completed(false); return }
         let wasEmpty = queuedFrames.isEmpty
         queuedFrames.append(QueuedFrame(frame: frame, completed: completed))
@@ -109,9 +116,9 @@ final class Viewer: NSView {
         }
     }
     private func watchProgress(_ generation: Int) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.125) { [weak self] in
             guard let self, self.watchGeneration == generation, !self.queuedFrames.isEmpty else { return }
-            if ProcessInfo.processInfo.systemUptime - self.progressTime >= 1 {
+            if ProcessInfo.processInfo.systemUptime - self.progressTime >= 0.25 {
                 let renderer = self.display.sampleBufferRenderer
                 if self.requestingFrames { renderer.stopRequestingMediaData(); self.requestingFrames = false }
                 renderer.flush(); self.format = nil; self.rendererPressure.reset(); self.rendererResets += 1
@@ -495,7 +502,10 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let feedback = self.host.active?.videoMetrics
             for s in self.streams { s.capture.tick(rttMs: rtt, deliveryMs: feedback?.pressureMs, peakDeliveryMs: feedback?.congestionMs) }
             if let feedback {
-                StreamPerformanceLog.shared.record(["side": "transport", "outstandingFrames": feedback.outstandingFrames,
+                let lane = self.host.active?.lane
+                StreamPerformanceLog.shared.record(["side": "transport", "videoPath": lane?.active == true ? "udp" : "tcp",
+                    "udpPackets": lane?.packets ?? 0, "udpRepairs": lane?.repairs ?? 0, "udpReceivedThrough": lane?.receivedThrough ?? 0,
+                    "sentThrough": self.host.active?.sentVideoCount ?? 0, "outstandingFrames": feedback.outstandingFrames,
                     "outstandingBytes": feedback.outstandingBytes, "queuedFrames": feedback.queuedFrames,
                     "congestionMs": feedback.congestionMs, "pressureMs": feedback.pressureMs, "minimumRttMs": feedback.minimumRttMs ?? NSNull(), "ledgerFull": feedback.ledgerFull])
             }
@@ -651,7 +661,8 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard outbound?.ready == true else { return }
             let text = stats.text(fps: frames, mbps: Double(bytes) * 8 / 1_000_000, timing: hostTiming)
             for b in boards { b.live(peer: peerName, metrics: text) }
-            StreamPerformanceLog.shared.record(["side": "viewer", "fps": frames, "bytes": bytes, "streams": remoteScreens.count,
+            StreamPerformanceLog.shared.record(["side": "viewer", "videoPath": outbound?.lane?.active == true ? "udp" : "tcp",
+                "receivedThrough": (outbound?.nextVideoID ?? 1) - 1, "fps": frames, "bytes": bytes, "streams": remoteScreens.count,
                 "rttMs": stats.rttMs ?? NSNull(), "encodeMs": stats.timed > 0 ? stats.encodeSum / Double(stats.timed) : NSNull(),
                 "receiveMs": stats.displayed > 0 ? stats.displaySum / Double(stats.displayed) : NSNull(), "skipped": stats.skipped,
                 "targetMbps": stats.bitrateMbps ?? NSNull(), "rendererResets": remoteScreens.reduce(viewer.rendererResets) { $0 + $1.viewer.rendererResets },
@@ -1133,6 +1144,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         var q = q
         // Old viewers ignore the extra field and never send the start packet.
         q.clipboard = host.active?.kind == .owner ? true : nil
+        q.udpVideo = host.active?.lane?.available == true ? true : nil
         q.audio = hostAudio?.rawValue; q.live = streamRequest?.live == true; q.revision = streamRequest?.revision
         if let r = streamRequest { q.bitrateMbps = r.bitrate.mbps; q.priority = r.priority }
         return q
@@ -1153,6 +1165,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             for s in streams { applyBitrate(s.capture, req) }
             if let q = lastEffective { let d = decorated(q); lastEffective = d; p.send(d.wireMessage()) }
         case .restart:
+            p.lane?.fallback("restart")
             configureFlow(p, req)
             for s in streams { startStream(for: p, request: req, screen: s.screen, streamed: s.capture.streamIndex != nil, source: s.source, size: s.size, existing: s) }
         }
@@ -1164,6 +1177,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         stopStreams()
         streamRequest = request
         configureFlow(p, request)
+        if p.kind == .owner, request?.udpVideo == true, request?.priority == .speed, request?.screens?.count == 1 {
+            p.openVideoLane()
+        }
         hostAudio = AudioCodec.choose(request?.audio)
         if let codec = hostAudio { startAudio(for: p, codec: codec) }
         statusText = (p.greet ? "Tailscale로 연결됨." : "암호화 연결됨.") + " 화면 전송 준비 중…"
@@ -1276,6 +1292,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if data.first == ScreenSwitch.messageType {
             guard let sw = ScreenSwitch.decodeWire(data), let req = streamRequest, let c = req.screens?.first(where: { $0.id == sw.clientScreenId }) else { p.close(); return }
             if sw.show == ScreenSource.virtualWire { return }
+            p.lane?.fallback("switch")
             if let old = streams.first(where: { $0.screen == c.id }) { old.stop(); streams.removeAll { $0 === old }; injector.rects[c.id] = nil }
             startStream(for: p, request: req, screen: c.id, streamed: true, source: ScreenSource(wire: sw.show), size: (c.pixelWidth, c.pixelHeight, c.scale))
             return
@@ -1336,8 +1353,9 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
             let saved = ScreenLayoutMemory.load(host: self.layoutHost, screens: self.clientScreens)
             for i in self.clientScreens.indices { let choice = saved[self.clientScreens[i].id]; self.clientScreens[i].show = choice == ScreenSource.virtualWire ? nil : choice }
-            let req = prefs.request(hevcDecode: VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC), screens: self.clientScreens,
+            var req = prefs.request(hevcDecode: VTIsHardwareDecodeSupported(kCMVideoCodecType_HEVC), screens: self.clientScreens,
                                     dockGesture: DockGesture.supported ? osBuild : nil)
+            if p.greet, req.priority == .speed, self.clientScreens.count == 1 { req.udpVideo = true }
             p.send(req.wireMessage())
             self.sentRequest = req; self.hostLive = false; self.answeredRevision = 0
             // Ready before the host answers: its audio config can arrive ahead of EffectiveQuality. The output
@@ -1367,7 +1385,12 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 if let r = eff.revision { guard r >= self.answeredRevision else { return }; self.answeredRevision = r }
                 self.hostLive = eff.live
                 if eff.clipboard == true {
-                    p?.acceptClipboardOffer { done in self.authorize(t.host, done) }
+                    p?.acceptClipboardOffer { done in
+                        self.authorize(t.host) { [weak p] allowed in
+                            done(allowed)
+                            if allowed && eff.udpVideo == true && self.sentRequest?.udpVideo == true { p?.openVideoLane() }
+                        }
+                    }
                 }
                 let codec = eff.audio.flatMap(AudioCodec.init(rawValue:)).flatMap { AudioCodec.supported.contains($0) ? $0 : nil }
                 if codec == nil { self.audioPlayer?.stop(); self.audioPlayer = nil }

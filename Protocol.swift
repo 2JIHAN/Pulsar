@@ -457,6 +457,22 @@ final class Peer {
     // Host side: nil until configured; `window` nil after configuring means the legacy unbounded path.
     private(set) var videoAck: Bool?
     private var window: VideoSendWindow?
+    private(set) var lane: VideoLane?
+    var nextVideoID: UInt64 { inbound.received + 1 }
+    var sentVideoCount: UInt64 { window?.sent ?? 0 }
+    var videoBudgetBps: Int { window?.bitrateBps ?? 0 }
+    private var bulkInFlight = false
+    private var writingUDP = false
+    func openVideoLane(allowLoopback: Bool = false) {
+        guard lane == nil, ready, !closed, greet,
+              kind == .owner ? videoAck == true : videoAcknowledgementsEnabled else { return }
+        lane = VideoLane(peer: self, allowLoopback: allowLoopback)
+    }
+    func receiveVideoMessage(_ data: Data, start: UInt64) {
+        guard !closed, let frame = try? VideoFrame.parse(data) else { close(); return }
+        packetStart = start
+        deliver(Inbound(packet: data, start: start, hello: false, video: frame))
+    }
     var onVideoBlocked: (() -> Void)?
     private var watchedSend: UInt64?
     private var queued = [(data: Data, valid: () -> Bool, sent: () -> Void)]()
@@ -531,16 +547,23 @@ final class Peer {
         for item in batch {
             guard !closed else { return }
             packetStart = item.start
-            if item.hello { ready = true; onReady?() } else { deliver(item) }
+            if item.hello { ready = true; onReady?() }
+            else { deliver(item) }
         }
         guard !closed else { return }
         if fault { close() } else if complete || error != nil { if let error { failure = error }; close() } else { receive() }
     }
     private func deliver(_ item: Inbound) {
         let packet = item.packet
+        if packet.first == VideoLane.type {
+            guard let lane else { close(); return }
+            lane.handle(packet); return
+        }
         if packet.first == FrameAck.messageType {
             // Only a host that negotiated ACKs accepts them; anything malformed or inconsistent closes.
             guard let n = FrameAck.decode(packet), window?.acknowledge(n) == true else { close(); return }
+            lane?.acknowledged(n)
+            if n == sentVideoCount { bulkInFlight = false }
             pumpVideo(); return
         }
         guard packet.first == 4 || packet.first == 8 else { onPacket?(packet); return }
@@ -623,9 +646,7 @@ final class Peer {
     func frame(_ data: Data, valid: @escaping () -> Bool = { true }, sent: @escaping () -> Void) {
         guard ready, !closed else { sent(); return }
         guard window != nil else {
-            connection.send(content: PacketParser.frame(data), completion: .contentProcessed { [weak self] error in
-                DispatchQueue.main.async { sent(); if error != nil { self?.close() } }
-            })
+            sendVideoTCP(data, sent: sent)
             return
         }
         guard !data.isEmpty, data.count <= PacketParser.limit else { sent(); close(); return }
@@ -640,11 +661,14 @@ final class Peer {
     }
     // Counts a frame only when it is handed to the socket. The send completion releases the encoder
     // slot; only the viewer's ACK frees the window.
-    private func pumpVideo() {
-        while ready, !closed, let head = queued.first {
+    func pumpVideo() {
+        while ready, !closed, !writingUDP, lane?.replaying != true, let head = queued.first {
             if !head.valid() { queued.removeFirst(); head.sent(); continue }
             let bytes = head.data.count + 4
-            guard window?.canSend(bytes) == true else {
+            // Very large keyframes cross TCP alone, after all preceding UDP frames
+            // are retired. The next delta must not overtake this reference frame.
+            let bulk = lane?.active == true && head.data.count > VideoFragments.maxFrame
+            guard !bulkInFlight, !bulk || window?.outstandingFrames == 0, window?.canSend(bytes) == true else {
                 // Probe once per blocked head, not on every capture or every ACK.
                 if let w = window, watchedSend != w.sent, onVideoBlocked != nil {
                     let sent = w.sent, acked = w.acked
@@ -660,11 +684,25 @@ final class Peer {
             }
             queued.removeFirst()
             window?.register(bytes)
-            let sent = head.sent
-            connection.send(content: PacketParser.frame(head.data), completion: .contentProcessed { [weak self] error in
-                DispatchQueue.main.async { sent(); if error != nil { self?.close() } }
-            })
+            bulkInFlight = bulk
+            guard let lane, lane.active else { sendVideoTCP(head.data, sent: head.sent); continue }
+            if bulk {
+                lane.reliable(head.data, id: sentVideoCount, sent: head.sent)
+            } else {
+                writingUDP = true
+                lane.transmit(head.data, id: sentVideoCount) { [weak self] in
+                    self?.writingUDP = false
+                    head.sent()
+                    self?.pumpVideo()
+                }
+            }
+            return
         }
+    }
+    func sendVideoTCP(_ data: Data, sent: @escaping () -> Void) {
+        connection.send(content: PacketParser.frame(data), completion: .contentProcessed { [weak self] error in
+            DispatchQueue.main.async { if error != nil { self?.close() }; sent() }
+        })
     }
     // Once a second: pump eligible frames, and close when frames sit unacknowledged for 10 s while the
     // viewer still sends other packets (it is alive but not consuming, or the counts diverged).
@@ -682,6 +720,7 @@ final class Peer {
     func close() {
         guard !closed else { return }; closed = true; ready = false
         clipboard = nil
+        lane?.close(); lane = nil
         connection.cancel()
         let pending = queued; queued = []
         for f in pending { f.sent() }
@@ -1229,6 +1268,7 @@ struct QualityRequest: Codable, Equatable {
     var audio: [String]? = nil
     var live: Bool? = nil
     var revision: UInt32? = nil
+    var udpVideo: Bool? = nil
 
     func wireMessage() -> Data {
         let json = (try? JSONEncoder().encode(self)) ?? Data()
@@ -1291,9 +1331,10 @@ struct EffectiveQuality: Codable, Equatable {
     var audio: String? = nil
     var live: Bool = false
     var revision: UInt32? = nil
+    var udpVideo: Bool? = nil
 
     enum CodingKeys: String, CodingKey {
-        case codec, chroma, bitrateMbps, maxResolution, fps, virtualDisplay, timing, cursor, dockGesture, priority, ack, clipboard, audio, live, revision
+        case codec, chroma, bitrateMbps, maxResolution, fps, virtualDisplay, timing, cursor, dockGesture, priority, ack, clipboard, audio, live, revision, udpVideo
     }
 
     init(codec: ResolvedCodec, chroma: ChromaOption, bitrateMbps: Int, maxResolution: MaxResolutionOption, fps: FPSOption, virtualDisplay: Bool = false, timing: Bool = false, cursor: Bool = false, dockGesture: Bool = false, ack: Bool = false) {
@@ -1326,6 +1367,7 @@ struct EffectiveQuality: Codable, Equatable {
         audio = try c.decodeIfPresent(String.self, forKey: .audio)
         live = try c.decodeIfPresent(Bool.self, forKey: .live) ?? false
         revision = try c.decodeIfPresent(UInt32.self, forKey: .revision)
+        udpVideo = try c.decodeIfPresent(Bool.self, forKey: .udpVideo)
     }
 
     static let legacyDefaults = EffectiveQuality(codec: .h264, chroma: .yuv420, bitrateMbps: 8, maxResolution: .p1080, fps: .fps30)

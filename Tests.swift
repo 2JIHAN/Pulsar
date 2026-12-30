@@ -530,7 +530,7 @@ final class TailnetHostTest {
             guard r.connected, !r.ready, s.closed(failure: r.failure, refused: r.greet && r.connected) == .retry(attempt: 1),
                   self.asked.count == 5, self.events == ["active"], self.viewer?.closed == false else { self.fail("rejection path state \(self.asked.count) \(self.events)") }
             print("PASS authorizer rejection closes the new connection before hello (counted as a refusal), active viewer untouched")
-            self.testClipboard()
+            self.testVideoLane()
         }
         r.start()
     }
@@ -1511,7 +1511,7 @@ func videoFlowTests() {
 
     // Negotiation: old JSON decodes without ack, new viewers ask, the host echoes only what was asked.
     let oldReq = Data([QualityRequest.messageType]) + Data(#"{"codec":"auto","chroma":"420","bitrate":0,"maxResolution":"1080p","fps":30,"hevcDecode":true}"#.utf8)
-    precondition(QualityRequest.decodeWire(oldReq)?.ack == nil)
+    precondition(QualityRequest.decodeWire(oldReq)?.ack == nil && QualityRequest.decodeWire(oldReq)?.udpVideo == nil)
     let manual = QualityRequest(codec: .auto, chroma: .yuv420, bitrate: .auto, maxResolution: .p1080, fps: .fps30, hevcDecode: true)
     precondition(manual.ack == nil && EffectiveQuality.resolve(manual, hostHEVCEncode: true).ack == false)
     let show = String(repeating: "A", count: 64)
@@ -1526,7 +1526,18 @@ func videoFlowTests() {
     var eff = EffectiveQuality.resolve(req, hostHEVCEncode: true, virtualDisplay: true, hostBuild: String(repeating: "B", count: 32), hostDockGesture: true)
     eff.priority = .quality
     precondition(eff.ack && eff.wireMessage().count <= EffectiveQuality.maxWireBytes && EffectiveQuality.decodeWire(eff.wireMessage()) == eff)
-    precondition(EffectiveQuality.legacyDefaults.ack == false)
+    precondition(EffectiveQuality.legacyDefaults.ack == false && EffectiveQuality.decodeWire(oldEff)?.udpVideo == nil)
+    var udp = req; udp.udpVideo = true; eff.udpVideo = true
+    precondition(QualityRequest.decodeWire(udp.wireMessage()) == udp && EffectiveQuality.decodeWire(eff.wireMessage()) == eff)
+    let token = Data(repeating: 5, count: 16), raw = Data(repeating: 6, count: 3000)
+    let assembly = VideoAssembly(bytes: raw.count)
+    for i in [2, 0, 1] {
+        let packet = VideoFragments.packet(raw, id: 1, index: i, token: token)
+        let part = VideoFragments.parse(packet, token: token)!
+        precondition(VideoFragments.parse(packet.dropLast(), token: token) == nil && VideoFragments.parse(packet, token: Data(repeating: 4, count: 16)) == nil)
+        precondition(assembly.insert(index: part.index, body: part.body) && !assembly.insert(index: part.index, body: part.body))
+    }
+    precondition(assembly.complete && assembly.data == raw && VideoFragments.count(VideoFragments.maxFrame + 1) == 0)
 
     let ms: UInt64 = 1_000_000
     // Cadence: 60 fps per stream at 40/100/200 ms RTT, 1 and 4 streams, frames sized to the bitrate.
@@ -1696,7 +1707,9 @@ private func clipboardTests() {
     guest.ready = true
     guest.hostClipboardPacket(ClipboardSync.start, board: board)
     guest.acceptClipboardOffer(board: board) { _ in preconditionFailure("guest authorized") }
-    precondition(guest.clipboard == nil)
+    guest.configureVideoFlow(ack: true, fps: 60, streams: 1, bitrateBps: 8_000_000)
+    guest.enableVideoAcknowledgements(true); guest.openVideoLane(allowLoopback: true)
+    precondition(guest.clipboard == nil && guest.lane == nil)
     let other = Peer(NWConnection(host: "127.0.0.1", port: 1, using: .tcp), greet: true)
     other.ready = true; other.acceptClipboardOffer(board: board) { $0(false) }
     precondition(other.clipboard == nil)
@@ -1704,6 +1717,46 @@ private func clipboardTests() {
 }
 
 extension TailnetHostTest {
+    func testVideoLane() {
+        let h = host.active!, v = viewer!
+        h.configureVideoFlow(ack: true, fps: 60, streams: 1, bitrateBps: 8_000_000)
+        v.enableVideoAcknowledgements(true)
+        h.openVideoLane(); v.openVideoLane()
+        precondition(h.lane == nil && v.lane == nil, "production path must reject loopback")
+        h.openVideoLane(allowLoopback: true); v.openVideoLane(allowLoopback: true)
+        func frame(_ kib: Int) -> Data {
+            Data([4, 1, 0, 1, 7, 0, 1, 8]) + withUnsafeBytes(of: UInt32(kib * 1024).bigEndian) { Data($0) } + Data(repeating: 7, count: kib * 1024)
+        }
+        let frames = [frame(4), frame(768), frame(256), frame(1)]
+        var sent = 0, received = 0, audio = 0, input = 0
+        let sound = AudioPacket(epoch: 1, sequence: 0, timestamp: 1, payload: Data([1])).wireMessage()
+        v.onVideo = { frame, retire in
+            precondition(received < frames.count && frame.message == frames[received])
+            received += 1; retire()
+        }
+        v.onPacket = { data in precondition(data == sound); audio += 1 }
+        host.onPacket = { _, data in precondition(data == Data([2, 99])); input += 1 }
+        func advance(_ stage: Int, _ tries: Int = 0) {
+            guard tries < 400 else { self.fail("video lane stage \(stage): delivered \(received), sent \(sent)") }
+            if stage == 0, h.lane?.active == true, v.lane?.active == true {
+                h.frame(frames[0]) { sent += 1 }; h.frame(frames[1]) { sent += 1 }
+                h.sendAudio(sound); v.send(Data([2, 99])); advance(1); return
+            }
+            if stage == 1, received == 2, h.videoMetrics?.outstandingFrames == 0 {
+                precondition(h.lane?.active == true && h.lane?.packets == 4)
+                h.frame(frames[2]) { sent += 1 }
+                h.lane?.fallback("switch")
+                h.frame(frames[3]) { sent += 1 }; advance(2); return
+            }
+            if stage == 2, sent == 4, received == 4, input == 1, audio == 1, h.videoMetrics?.outstandingFrames == 0 {
+                precondition(h.lane?.available == false && v.lane?.available == false)
+                print("PASS owner UDP, oversized TCP reference, mid-frame fallback, ordered ACKs, input and audio")
+                v.onVideo = nil; self.testClipboard(); return
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) { advance(stage, tries + 1) }
+        }
+        advance(0)
+    }
     func testClipboard() {
         let a = NSPasteboard.withUniqueName(), b = NSPasteboard.withUniqueName()
         let v = viewer!, h = host.active!
