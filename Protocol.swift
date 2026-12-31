@@ -473,21 +473,21 @@ final class Peer {
     var authorizeUDP: ((@escaping (Bool) -> Void) -> Void)?
     var onRefreshVideo: (() -> Void)?
     private var needsSync = Set<UInt8>()
-    func openUDPSession(allowLoopback: Bool = false) {
+    func openUDPSession(allowLoopback: Bool = false, fallback: Bool = false) {
         guard udp == nil, lane == nil, ready, !closed, greet, sentVideoCount == 0, nextVideoID == 1,
               kind == .owner ? videoAck == true : videoAcknowledgementsEnabled else { return }
-        guard let session = UDPSession(peer: self, allowLoopback: allowLoopback) else { close(); return }
+        guard let session = UDPSession(peer: self, allowLoopback: allowLoopback, fallback: fallback) else { close(); return }
         udp = session; session.begin()
     }
     private func negotiateUDP(_ data: Data) {
         if let udp { udp.accept(data); return }
-        guard kind == .guest, greet, data.count == 19, let authorizeUDP else { close(); return }
+        guard kind == .guest, greet, data.count == 19 || (data.count == 20 && data.last == 1), let authorizeUDP else { close(); return }
         self.authorizeUDP = nil
         authorizeUDP { [weak self] ok in
             guard let self, !self.closed else { return }
             guard ok else { self.close(); return }
             self.enableVideoAcknowledgements(true)
-            self.openUDPSession()
+            self.openUDPSession(fallback: data.count == 20)
             self.udp?.accept(data)
         }
     }
@@ -536,21 +536,28 @@ final class Peer {
     func start() {
         connection.stateUpdateHandler = { [weak self] state in DispatchQueue.main.async { self?.handle(state) } }
         connection.start(queue: networkQueue)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in if let self = self, !self.ready { self.close() } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8) { [weak self] in if let self = self, !self.ready { self.close(reason: "handshakeTimeout") } }
     }
     private func handle(_ state: NWConnection.State) {
-        guard !closed, udp?.paired != true else { return }
+        guard !closed else { return }
+        if let udp, udp.paired {
+            switch state {
+            case .failed, .cancelled: udp.tcpLost()
+            default: break
+            }
+            return
+        }
         switch state {
         case .ready where greet:
             connected = true
             connection.send(content: PacketParser.frame(Self.hello), completion: .contentProcessed { [weak self] e in
-                if e != nil { DispatchQueue.main.async { self?.close() } }
+                if e != nil { DispatchQueue.main.async { self?.close(reason: "helloSendFailed") } }
             })
             receive()
         case .ready: connected = true; ready = true; onReady?(); receive()
-        case .failed(let error): failure = error; close()
-        case .cancelled: close()
-        case .waiting(let error): if case .tls = error { failure = error; close() }
+        case .failed(let error): failure = error; close(reason: "tcpFailed")
+        case .cancelled: close(reason: "tcpCancelled")
+        case .waiting(let error): if case .tls = error { failure = error; close(reason: "tlsFailed") }
         default: break
         }
     }
@@ -592,17 +599,23 @@ final class Peer {
     }
     private func publish(_ batch: [Inbound], got: Bool, fault: Bool, complete: Bool, error: NWError?) {
         guard !closed else { return }
-        if udp?.paired == true { return }
-        if got { lastReceive = Date() }
+        if let udp, udp.paired, !udp.hasTCP { return }
+        if got, udp?.paired != true { lastReceive = Date() }
         for item in batch {
             guard !closed else { return }
+            if let udp, udp.paired {
+                guard udp.hasTCP else { return }
+                udp.receiveTCP(item.packet)
+                continue
+            }
             packetStart = item.start
             if item.hello { ready = true; onReady?() }
             else { deliver(item) }
-            if udp?.paired == true { return }
+            if let udp, udp.paired, !udp.hasTCP { return }
         }
         guard !closed else { return }
-        if fault { close() } else if complete || error != nil { if let error { failure = error }; close() } else { receive() }
+        if let udp, udp.paired, fault || complete || error != nil { udp.tcpLost(); return }
+        if fault { close(reason: "invalidPacket") } else if complete || error != nil { if let error { failure = error }; close(reason: error == nil ? "tcpEOF" : "tcpReceiveFailed") } else { receive() }
     }
     // Both renderer completion and a contiguous receipt prove delivery. They can
     // arrive in either order. Only completion must be monotonic on the TCP stream.
@@ -696,12 +709,12 @@ final class Peer {
     }
     func sendHandshake(_ data: Data) {
         guard ready, !closed, !udpActive else { return }
-        guard pendingControl < 64 else { close(); return }
+        guard pendingControl < 64 else { close(reason: "controlOverflow"); return }
         pendingControl += 1
         connection.send(content: PacketParser.frame(data), completion: .contentProcessed { [weak self] error in
             DispatchQueue.main.async {
                 guard let self = self else { return }; self.pendingControl -= 1
-                if error != nil && !self.udpActive { self.close() }
+                if error != nil && !self.udpActive { self.close(reason: "controlSendFailed") }
             }
         })
     }
@@ -809,7 +822,7 @@ final class Peer {
     func checkVideoProgress() {
         guard !closed, window != nil else { return }
         pumpVideo()
-        if window?.stalled() == true, Date().timeIntervalSince(lastReceive) < 10 { close() }
+        if window?.stalled() == true, Date().timeIntervalSince(lastReceive) < 10 { close(reason: "videoAckStall") }
     }
     private func watchVideoProgress() {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
@@ -817,8 +830,14 @@ final class Peer {
             self.checkVideoProgress(); self.watchVideoProgress()
         }
     }
-    func close() {
-        guard !closed else { return }; closed = true; ready = false
+    func close(reason: String = "local") {
+        guard !closed else { return }
+        closed = true
+        StreamPerformanceLog.shared.record(["side": "transport", "event": "close", "reason": reason,
+            "ready": ready, "connected": connected, "udpActive": udpActive,
+            "silenceMs": Int(Date().timeIntervalSince(lastReceive) * 1000),
+            "error": failure.map { String(describing: $0) } ?? ""])
+        ready = false
         clipboard = nil
         udp?.close(); udp = nil
         lane?.close(); lane = nil
@@ -883,15 +902,21 @@ struct ViewerSession {
     private(set) var target: DialTarget?
     private(set) var generation = 0
     private(set) var attempts = 0
+    private(set) var nextRetryDelay = Self.retryDelay
+    private var lastImmediateRetry: Date?
+    private var established = false
     private var refusals = 0
     private var live = false
     private var since: Date?
     mutating func start(_ t: DialTarget) { stop(); target = t }
-    mutating func stop() { target = nil; generation += 1; attempts = 0; refusals = 0; live = false; since = nil }
+    mutating func stop() {
+        target = nil; generation += 1; attempts = 0; refusals = 0; live = false; since = nil
+        established = false; lastImmediateRetry = nil; nextRetryDelay = Self.retryDelay
+    }
     // TCP hello rules out an account refusal, but a failed UDP upgrade must
     // still count toward the original reconnect deadline.
     mutating func greeted() { live = true }
-    mutating func connected() { live = true; attempts = 0; refusals = 0; since = nil }
+    mutating func connected() { established = true; live = true; attempts = 0; refusals = 0; since = nil }
     // `refused`: TCP connected but the host closed before its hello, which is what a whois rejection looks like.
     mutating func closed(failure: NWError?, refused: Bool = false, now: Date = Date()) -> Decision {
         guard target != nil else { return .idle }
@@ -904,6 +929,13 @@ struct ViewerSession {
         } else { refusals = 0 }
         let start = since ?? now; since = start
         guard now.timeIntervalSince(start) < Self.retryWindow else { stop(); return .giveUp }
+        // A peer that repeatedly connects and immediately drops must not spin the dialer.
+        nextRetryDelay = Self.retryDelay
+        if established, now.timeIntervalSince(lastImmediateRetry ?? .distantPast) >= Self.retryDelay {
+            nextRetryDelay = 0
+            lastImmediateRetry = now
+        }
+        established = false
         attempts += 1
         return .retry(attempt: attempts)
     }
@@ -1375,6 +1407,7 @@ struct QualityRequest: Codable, Equatable {
     // A distinct key keeps 0.23.0 peers on their original TCP/FrameAck path.
     var udpVideo2: Bool? = nil
     var udpSession: Bool? = nil
+    var tcpRecovery: Bool? = nil
 
     func wireMessage() -> Data {
         let json = (try? JSONEncoder().encode(self)) ?? Data()

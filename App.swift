@@ -550,7 +550,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let self = self else { return }
             for p in self.host.peers where p.ready {
                 let timed = p === self.host.active && self.streamRequest?.timing == true
-                if Date().timeIntervalSince(p.lastReceive) > 20 { p.close() } else { p.send(timed ? TimedPing.ping(TimedPing.now()) : Data([3])) }
+                if Date().timeIntervalSince(p.lastReceive) > 20 { p.close(reason: "hostSilence") } else { p.send(timed ? TimedPing.ping(TimedPing.now()) : Data([3])) }
             }
             let rtt = self.hostRtt; self.hostRtt = nil
             let feedback = self.host.active?.videoMetrics
@@ -558,7 +558,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let feedback {
                 let lane = self.host.active?.lane
                 let session = self.host.active?.udp
-                StreamPerformanceLog.shared.record(["side": "transport", "videoPath": session != nil ? (session?.active == true ? "udpOnly" : "handshake") : (lane?.active == true ? "udp" : "tcp"),
+                StreamPerformanceLog.shared.record(["side": "transport", "videoPath": session != nil ? (session?.active == true ? (session?.usingTCP == true ? "tcpRecovery" : "udpOnly") : "handshake") : (lane?.active == true ? "udp" : "tcp"),
                     "udpPackets": session?.video.packets ?? lane?.packets ?? 0, "udpRepairs": session?.video.repairs ?? lane?.repairs ?? 0, "udpReceivedThrough": session?.video.receivedThrough ?? lane?.receivedThrough ?? 0,
                     "consumedThrough": self.host.active?.consumedVideoCount ?? 0,
                     "sentThrough": self.host.active?.sentVideoCount ?? 0, "outstandingFrames": feedback.outstandingFrames,
@@ -566,7 +566,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     "congestionMs": feedback.congestionMs, "pressureMs": feedback.pressureMs, "minimumRttMs": feedback.minimumRttMs ?? NSNull(), "ledgerFull": feedback.ledgerFull])
             }
             if let p = self.outbound, p.ready {
-                if Date().timeIntervalSince(p.lastReceive) > ViewerSession.silenceLimit { p.close() } else { p.send(self.hostTiming ? TimedPing.ping(TimedPing.now()) : Data([3])) }
+                if Date().timeIntervalSince(p.lastReceive) > ViewerSession.silenceLimit { p.close(reason: "viewerSilence") } else { p.send(self.hostTiming ? TimedPing.ping(TimedPing.now()) : Data([3])) }
             }
         }
         uiTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
@@ -720,7 +720,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard outbound?.ready == true else { return }
             let text = stats.text(fps: frames, mbps: Double(bytes) * 8 / 1_000_000, timing: hostTiming)
             for b in boards { b.live(peer: peerName, metrics: text) }
-            StreamPerformanceLog.shared.record(["side": "viewer", "videoPath": outbound?.udpActive == true ? "udpOnly" : (outbound?.lane?.active == true ? "udp" : "tcp"),
+            StreamPerformanceLog.shared.record(["side": "viewer", "videoPath": outbound?.udpActive == true ? (outbound?.udp?.usingTCP == true ? "tcpRecovery" : "udpOnly") : (outbound?.lane?.active == true ? "udp" : "tcp"),
                 "receivedThrough": (outbound?.nextVideoID ?? 1) - 1, "fps": frames, "bytes": bytes, "streams": remoteScreens.count,
                 "rttMs": stats.rttMs ?? NSNull(), "encodeMs": stats.timed > 0 ? stats.encodeSum / Double(stats.timed) : NSNull(),
                 "receiveMs": stats.displayed > 0 ? stats.displaySum / Double(stats.displayed) : NSNull(), "skipped": stats.skipped,
@@ -1241,7 +1241,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard let self, let p, self.host.active === p else { return }
                 for stream in self.streams { stream.capture.requestKeyframe() }
             }
-            p.openUDPSession()
+            p.openUDPSession(fallback: request?.tcpRecovery == true)
             guard !p.closed else { return }
         } else if p.kind == .owner, request?.udpVideo2 == true, request?.priority == .speed, request?.screens?.count == 1 {
             p.openVideoLane()
@@ -1423,6 +1423,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                                     dockGesture: DockGesture.supported ? osBuild : nil)
             if p.greet, req.ack == true {
                 req.udpSession = true
+                req.tcpRecovery = true
                 p.authorizeUDP = { [weak self] done in self?.authorize(t.host, done) ?? done(false) }
             }
             if p.greet, req.priority == .speed, self.clientScreens.count == 1 { req.udpVideo2 = true }
@@ -1542,7 +1543,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 self.statusText = "재연결 중… (\(attempt)회)"
                 if self.inSession { for b in self.boards { b.reconnecting(attempt, peer: self.peerName) } }
                 let generation = self.session.generation
-                DispatchQueue.main.asyncAfter(deadline: .now() + ViewerSession.retryDelay) { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + self.session.nextRetryDelay) { [weak self] in
                     guard let self, self.session.generation == generation, self.outbound == nil else { return }
                     self.dial()
                 }
@@ -1554,7 +1555,7 @@ final class App: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         p.start()
     }
-    @objc func disconnectViewer() { session.stop(); liveWork?.cancel(); liveWork = nil; let p = outbound; outbound = nil; p?.close(); audioPlayer?.stop(); audioPlayer = nil; viewer.clear(); leaveSession(); updateSystemInput() }
+    @objc func disconnectViewer() { session.stop(); liveWork?.cancel(); liveWork = nil; let p = outbound; outbound = nil; p?.close(reason: "userDisconnect"); audioPlayer?.stop(); audioPlayer = nil; viewer.clear(); leaveSession(); updateSystemInput() }
     // Settings edited. Edge settings apply here at once; quality goes to a live host after a short debounce.
     func qualityEdited() {
         let prefs = StreamQualityPreferences.load()

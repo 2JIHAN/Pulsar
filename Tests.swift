@@ -662,19 +662,26 @@ func sessionTests(_ code: ConnectionCode) {
     let t0 = Date(timeIntervalSince1970: 1000)
     let code = DialTarget(code)
     var s = ViewerSession(); s.start(code)
-    precondition(s.closed(failure: nil, now: t0) == .retry(attempt: 1) && s.closed(failure: .posix(.ETIMEDOUT), now: t0 + 2) == .retry(attempt: 2))
+    precondition(s.closed(failure: nil, now: t0) == .retry(attempt: 1) && s.nextRetryDelay == 2)
+    precondition(s.closed(failure: .posix(.ETIMEDOUT), now: t0 + 2) == .retry(attempt: 2) && s.nextRetryDelay == 2)
     s.connected()
-    precondition(s.closed(failure: .tls(-9806), now: t0 + 10) == .retry(attempt: 1))
-    precondition(s.closed(failure: nil, now: t0 + 129) == .retry(attempt: 2) && s.closed(failure: nil, now: t0 + 130) == .giveUp && s.target == nil)
+    precondition(s.closed(failure: nil, now: t0 + 4) == .retry(attempt: 1) && s.nextRetryDelay == 0)
+    s.connected()
+    precondition(s.closed(failure: nil, now: t0 + 4.1) == .retry(attempt: 1) && s.nextRetryDelay == 2)
+    s.connected()
+    precondition(s.closed(failure: .tls(-9806), now: t0 + 10) == .retry(attempt: 1) && s.nextRetryDelay == 0)
+    precondition(s.closed(failure: nil, now: t0 + 129) == .retry(attempt: 2) && s.nextRetryDelay == 2)
+    precondition(s.closed(failure: nil, now: t0 + 130) == .giveUp && s.target == nil)
     s.start(code); precondition(s.closed(failure: .tls(-9820)) == .wrongCode && s.target == nil)
     s.start(code); let g = s.generation; s.stop(); precondition(s.generation != g && s.closed(failure: nil) == .idle)
-    print("PASS viewer session retries non-user closes every \(Int(ViewerSession.retryDelay))s for 2 minutes, stops on wrong code and user stop")
+    print("PASS viewer session retries immediately after connection, then every \(Int(ViewerSession.retryDelay))s for 2 minutes, stops on wrong code and user stop")
     let tail = DialTarget(tailnet: "100.76.63.21")
     precondition(tail.port == 47700 && tail.secret == nil)
     s.start(tail)
     for i in 0..<4 {
         s.greeted()
         precondition(s.closed(failure: nil, refused: true, now: t0 + Double(i * 30)) == .retry(attempt: i + 1))
+        precondition(s.nextRetryDelay == ViewerSession.retryDelay)
     }
     s.greeted()
     precondition(s.closed(failure: nil, refused: true, now: t0 + 120) == .giveUp)
@@ -1564,7 +1571,7 @@ func videoFlowTests() {
     eff.priority = .quality
     precondition(eff.ack && eff.wireMessage().count <= EffectiveQuality.maxWireBytes && EffectiveQuality.decodeWire(eff.wireMessage()) == eff)
     precondition(EffectiveQuality.legacyDefaults.ack == false && EffectiveQuality.decodeWire(oldEff)?.udpVideo2 == nil)
-    var udp = req; udp.udpVideo2 = true; udp.udpSession = true; eff.udpVideo2 = true
+    var udp = req; udp.udpVideo2 = true; udp.udpSession = true; udp.tcpRecovery = true; eff.udpVideo2 = true
     precondition(QualityRequest.decodeWire(udp.wireMessage()) == udp && EffectiveQuality.decodeWire(eff.wireMessage()) == eff)
     let token = Data(repeating: 5, count: 16), raw = Data(repeating: 6, count: 3000)
     let assembly = VideoAssembly(bytes: raw.count)
@@ -1841,7 +1848,7 @@ extension TailnetHostTest {
         }
         v.acceptClipboardOffer(board: a) { $0(true) }
     }
-    func testUDPSession() {
+    func testUDPSession(fallback: Bool = false) {
         precondition(host.active == nil && host.peers.isEmpty)
         allow = true
         let v = client(); viewer = v
@@ -1852,13 +1859,46 @@ extension TailnetHostTest {
             precondition(h.kind == .owner && v.kind == .guest && h.greet && v.greet)
             h.configureVideoFlow(ack: true, fps: 60, streams: 1, bitrateBps: 8_000_000)
             v.enableVideoAcknowledgements(true)
-            h.openUDPSession(allowLoopback: true); v.openUDPSession(allowLoopback: true)
-            self.checkUDPSession(h, v)
+            h.openUDPSession(allowLoopback: true, fallback: fallback)
+            v.openUDPSession(allowLoopback: true, fallback: fallback)
+            if fallback { self.checkFailover(h, v) } else { self.checkUDPSession(h, v) }
         }
         host.onActive = { _ in begin() }
         v.onReady = begin
         v.onClose = { self.fail("UDP viewer closed unexpectedly") }
         v.start()
+    }
+    private func checkFailover(_ h: Peer, _ v: Peer) {
+        let key = frame(32), next = frame(2)
+        let input = TimedPing.ping(42)
+        var delivered = [Data](), inputs = [Data]()
+        var phase = 0
+        host.onPacket = { _, data in inputs.append(data) }
+        v.onVideo = { frame, retire in delivered.append(frame.message); retire() }
+        h.onRefreshVideo = { [weak h] in h?.frame(key) {} }
+        func advance(_ tries: Int = 0) {
+            guard tries < 700, !h.closed, !v.closed else { self.fail("failover phase \(phase)") }
+            if phase == 0, h.udpActive, v.udpActive {
+                h.udp?.dropDatagramsForTest = true
+                v.udp?.dropDatagramsForTest = true
+                h.frame(self.frame(1)) {}; v.send(input)
+                phase = 1
+            } else if phase == 1, h.udp?.usingTCP == true, v.udp?.usingTCP == true,
+                      delivered == [key], inputs == [input], h.videoMetrics?.outstandingFrames == 0 {
+                h.udp?.dropDatagramsForTest = false
+                v.udp?.dropDatagramsForTest = false
+                phase = 2
+            } else if phase == 2, h.udp?.usingTCP == false, v.udp?.usingTCP == false {
+                h.frame(next) {}; phase = 3
+            } else if phase == 3, delivered == [key, next], h.videoMetrics?.outstandingFrames == 0 {
+                precondition(inputs == [input] && h.udpActive && v.udpActive)
+                v.onClose = nil; v.close(); h.close(); self.listener.cancel()
+                print("PASS UDP blackout: reset over TCP, ordered control once, UDP resume without redial")
+                print("SELF-TEST PASS"); exit(0)
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.01) { advance(tries + 1) }
+        }
+        advance()
     }
     private func checkUDPSession(_ h: Peer, _ v: Peer) {
         let frames = [frame(4), frame(768), frame(2), frame(1)]
@@ -1887,9 +1927,8 @@ extension TailnetHostTest {
             if v.closed {
                 if h.closed {
                     precondition(!h.udpActive && !v.udpActive && self.host.active == nil && self.host.peers.isEmpty)
-                    self.listener.cancel()
                     print("PASS UDP-only peers: TCP cancelled, reliable controls, move, audio, oversized video, delivery credit and remote close")
-                    print("SELF-TEST PASS"); exit(0)
+                    self.testUDPSession(fallback: true); return
                 }
             } else if !started, h.udpActive, v.udpActive, case .cancelled = h.connection.state, case .cancelled = v.connection.state {
                 precondition(h.lane == nil && v.lane == nil)

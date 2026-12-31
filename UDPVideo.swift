@@ -35,6 +35,7 @@ final class UDPVideo {
     }
     private var flights = [Flight]()
     private var barrier: UInt64?
+    var waitingForReset: Bool { barrier != nil }
     private var pacing = false
     private var checking = false
 
